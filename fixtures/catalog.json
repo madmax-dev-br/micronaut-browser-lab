@@ -1,0 +1,40 @@
+{
+  "examples": [
+    {
+      "id": "micronaut-tasks-demo-all",
+      "title": "Micronaut 4 Tasks Service (Shadow JAR)",
+      "fileName": "micronaut-tasks-demo-all.jar",
+      "url": "./fixtures/jars/micronaut-tasks-demo-all.jar",
+      "badge": "Real Fat JAR",
+      "description": "Real Micronaut 4.10 + Java 21 shadow JAR (runnable with java -jar). Exercises @Controller CRUD, Java records, @Singleton DI, @PostConstruct, @Value/application.yml, @ServerFilter, @Error handlers, Java streams/lambdas, SLF4J logs, and outbound java.net.http.HttpClient.",
+      "tags": ["Micronaut 4", "Java 21", "Shadow JAR", "CRUD", "@ServerFilter", "@Error", "HttpClient"]
+    },
+    {
+      "id": "micronaut-tasks-demo-thin",
+      "title": "Micronaut 4 Tasks Service (Thin JAR)",
+      "fileName": "micronaut-tasks-demo-thin.jar",
+      "url": "./fixtures/jars/micronaut-tasks-demo-thin.jar",
+      "badge": "Thin JAR · 24 KB",
+      "description": "The exact same Micronaut 4 application packaged as a tiny thin JAR without bundled dependencies — instant load in the Web Worker.",
+      "tags": ["Micronaut 4", "Thin JAR", "Instant load"]
+    },
+    {
+      "id": "micronaut-calculator-demo-all",
+      "title": "Micronaut 4 Calculator & Primes (Shadow JAR)",
+      "fileName": "micronaut-calculator-demo-all.jar",
+      "url": "./fixtures/jars/micronaut-calculator-demo-all.jar",
+      "badge": "Real Fat JAR",
+      "description": "Real Micronaut 4 shadow JAR configured on port 8082. Exercises BigDecimal exact division/rounding, Sieve of Eratosthenes loops in JVM bytecode, and POST JSON record stats.",
+      "tags": ["Micronaut 4", "Port 8082", "BigDecimal", "Bytecode Loops"]
+    },
+    {
+      "id": "micronaut-calculator-demo-thin",
+      "title": "Micronaut 4 Calculator & Primes (Thin JAR)",
+      "fileName": "micronaut-calculator-demo-thin.jar",
+      "url": "./fixtures/jars/micronaut-calculator-demo-thin.jar",
+      "badge": "Thin JAR · 12 KB",
+      "description": "Compact thin JAR variant of the Micronaut 4 calculator microservice.",
+      "tags": ["Micronaut 4", "Thin JAR", "Port 8082"]
+    }
+  ]
+}

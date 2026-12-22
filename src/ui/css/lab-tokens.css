@@ -1,0 +1,32 @@
+/* Micronaut Browser Lab design tokens — matching APK Browser Lab & iOS Browser Lab monochrome chrome.
+   Neutral black, gray and white; ink-as-accent; muted green for running/exposed/2xx; muted amber for warnings/experimental;
+   muted red for errors/4xx/5xx. Zero external fonts or CDNs. */
+:root{
+  --bg:#F4F4F4;--surface:#FFFFFF;--surface-2:#F8F8F8;--ink:#141414;--soft:#3B3B3B;--muted:#5E5E5E;--line:#DEDEDE;--line-strong:#B0B0B0;
+  --accent:#141414;--accent-ink:#141414;--accent-soft:#EAEAEA;--accent-hover:#3B3B3B;--on-accent:#FFFFFF;
+  --amber:#9A6A1F;--amber-ink:#7A5214;--amber-soft:#F5EFE4;
+  --run:#2F7D55;--ok:#2B6B4A;--ok-soft:#E7F0EA;
+  --warn:#A33A32;--warn-soft:#F7EAE8;
+  --code-bg:#EEEEEE;--code-ink:#1F1F1F;
+  --grid:#E2E2E2;--scrim:rgba(0,0,0,.5);--scrollbar:#C2C2C2;
+  --r-control:8px;--r-panel:14px;--r-pill:999px;
+  --bar-h:56px;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Roboto Mono",monospace;
+  --ring:0 0 0 2px var(--bg),0 0 0 4px var(--accent);
+}
+:root[data-theme=dark]{
+  --bg:#000000;--surface:#121212;--surface-2:#1A1A1A;--ink:#F2F2F2;--soft:#C9C9C9;--muted:#A0A0A0;--line:#2A2A2A;--line-strong:#4D4D4D;
+  --accent:#F2F2F2;--accent-ink:#FFFFFF;--accent-soft:#2B2B2B;--accent-hover:#FFFFFF;--on-accent:#000000;
+  --amber:#C9A060;--amber-ink:#D9B87F;--amber-soft:#262017;
+  --run:#6CBF94;--ok:#7FC9A0;--ok-soft:#14221A;
+  --warn:#E8988F;--warn-soft:#2A1817;
+  --code-bg:#1A1A1A;--code-ink:#E2E2E2;
+  --grid:#1C1C1C;--scrim:rgba(0,0,0,.7);--scrollbar:#4D4D4D;
+}
+html{scrollbar-color:var(--scrollbar) transparent}
+body{margin:0;font-family:var(--sans);font-size:13px;line-height:1.45;background:var(--bg);color:var(--ink)}
+*{box-sizing:border-box}
+::selection{background:var(--accent);color:var(--on-accent)}
+[hidden]{display:none!important}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}

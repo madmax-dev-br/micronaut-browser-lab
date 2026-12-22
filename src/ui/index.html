@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <script>try { document.documentElement.dataset.theme = localStorage.getItem('mlab-theme') === 'light' ? 'light' : 'dark'; } catch { document.documentElement.dataset.theme = 'dark'; }</script>
+  <title>Micronaut Browser Lab</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23141414'/%3E%3Cpath d='M7 22V10l9 6 9-6v12h-3.2v-6.4L16 19.6l-5.8-4V22H7z' fill='%236CBF94'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./css/lab-tokens.css">
+  <link rel="stylesheet" href="./css/lab.css">
+</head>
+<body>
+  <header class="topbar">
+    <a href="./" class="brand" aria-label="Micronaut Browser Lab">
+      <svg class="brand-icon" viewBox="0 0 32 32" width="26" height="26" aria-hidden="true">
+        <rect width="32" height="32" rx="8" fill="currentColor" opacity=".12"/>
+        <path d="M6.5 22.5V9.5L16 16l9.5-6.5v13h-3.4v-6.8L16 20l-6.1-4.3v6.8H6.5z" fill="var(--run)"/>
+      </svg>
+      <span>Micronaut <b>Browser Lab</b></span>
+    </a>
+    <span class="beta">Experimental</span>
+    <nav class="topnav" aria-label="Lab tools">
+      <a class="site-link" id="relay-status-link" href="http://127.0.0.1:8788/" target="_blank" rel="noopener" hidden>Relay Dashboard ↗</a>
+      <button type="button" id="open-examples-nav" class="cp-button">Examples</button>
+      <a class="theme-toggle" href="https://github.com/madmax-dev-br/micronaut-browser-lab" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository" title="GitHub repository"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg></a>
+      <button type="button" id="theme-toggle" class="theme-toggle" aria-label="Toggle light/dark theme" title="Toggle light/dark theme"><span aria-hidden="true">◐</span></button>
+    </nav>
+  </header>
+
+  <main>
+    <div class="workspace">
+      <aside class="controls-column">
+        <section id="jar-panel" class="card">
+          <h2 class="rail-title">Open Micronaut JAR</h2>
+          <label id="drop-zone" class="drop-zone" for="jar-file">
+            <strong>Drop a .jar here</strong>
+            <span>or <u>choose a file</u></span>
+            <small>Accepts real Micronaut 4 shadow/fat JARs and thin application JARs (Java 8–21 bytecode). The file never leaves this browser.</small>
+          </label>
+          <input id="jar-file" type="file" accept=".jar,application/java-archive" class="visually-hidden">
+          <div class="demo-row">
+            <span>No JAR at hand?</span>
+            <div class="demo-actions">
+              <button id="demo-tasks-btn" class="cp-button primary" type="button">Run tasks demo</button>
+              <button id="demo-calc-btn" class="cp-button" type="button">Calculator</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" aria-label="Controls">
+          <details id="control-panel" class="control-panel" open>
+            <summary>
+              <h2 class="rail-title">Controls</h2>
+              <span id="controls-summary" class="quiet-badge">:8080 · strict</span>
+              <span class="trace-chevron" aria-hidden="true">⌄</span>
+            </summary>
+
+            <div class="cp-filter" role="search">
+              <label for="cp-filter" class="visually-hidden">Find a control</label>
+              <input id="cp-filter" type="search" spellcheck="false" autocomplete="off" placeholder="Find a control (port, relay, mock, tolerant…)">
+              <p id="cp-filter-status" class="cp-filter-status" role="status" aria-live="polite"></p>
+            </div>
+
+            <div class="cp-config" role="group" aria-label="Configuration">
+              <span class="cp-config-title">Configuration</span>
+              <button id="cfg-export" class="cp-button" type="button">Export</button>
+              <button id="cfg-import" class="cp-button" type="button">Import</button>
+              <input id="cfg-import-file" type="file" accept="application/json,.json" hidden>
+              <p id="cfg-status" class="cp-note cp-config-status" role="status" aria-live="polite"></p>
+            </div>
+
+            <!-- Service -->
+            <details class="cp-group" id="cp-sec-service" open>
+              <summary><h3>Service</h3><span id="cp-sum-service" class="cp-badge">port auto</span><span class="trace-chevron">⌄</span></summary>
+              <div class="cp-body">
+                <section class="cp-sub">
+                  <h4 class="cp-subtitle">Server &amp; Environment</h4>
+                  <div class="cp-item" data-keywords="port http listen server">
+                    <label for="svc-port">Server port override</label>
+                    <input id="svc-port" type="number" min="1" max="65535" placeholder="from yml">
+                  </div>
+                  <div class="cp-item cp-stack" data-keywords="profiles environments micronaut">
+                    <label for="svc-profiles">Active profiles (comma-separated)</label>
+                    <input id="svc-profiles" type="text" spellcheck="false" placeholder="dev, local">
+                  </div>
+                  <div class="cp-item cp-stack" data-keywords="properties application.yml config value">
+                    <label for="svc-props">Property overrides (<code>key=value</code> per line)</label>
+                    <textarea id="svc-props" spellcheck="false" placeholder="app.greeting=Ola do Micronaut Lab&#10;app.environment=custom"></textarea>
+                  </div>
+                  <div class="cp-item cp-stack" data-keywords="env environment variables">
+                    <label for="svc-env">Environment variables (<code>KEY=VAL</code> per line)</label>
+                    <textarea id="svc-env" spellcheck="false" placeholder="APP_GREETING=Hello from ENV"></textarea>
+                  </div>
+                  <p class="cp-note">Service settings apply when the JAR is started or restarted.</p>
+                  <div class="cp-row">
+                    <button id="svc-restart" class="cp-button primary" type="button" disabled>Apply &amp; Restart JAR</button>
+                  </div>
+                </section>
+              </div>
+            </details>
+
+            <!-- Relay & Machine Bridge -->
+            <details class="cp-group" id="cp-sec-relay" open>
+              <summary><h3>Relay &amp; Machine</h3><span id="cp-sum-relay" class="cp-badge">searching</span><span class="trace-chevron">⌄</span></summary>
+              <div class="cp-body">
+                <section class="cp-sub">
+                  <h4 class="cp-subtitle">Local Machine Exposure</h4>
+                  <div class="cp-item cp-stack" data-keywords="relay bridge localhost machine port expose">
+                    <label for="net-relay">Local relay address</label>
+                    <input id="net-relay" type="url" value="http://127.0.0.1:8788" spellcheck="false">
+                  </div>
+                  <div class="cp-item" data-keywords="expose publish port machine bridge">
+                    <label for="net-auto-expose">Expose service on machine</label>
+                    <input id="net-auto-expose" type="checkbox" role="switch" checked>
+                  </div>
+                  <div class="cp-row">
+                    <button id="relay-reconnect" class="cp-button" type="button">Connect relay</button>
+                    <button id="relay-copy-cmd" class="cp-button" type="button">Copy start cmd</button>
+                  </div>
+                  <p id="relay-note" class="cp-note" role="status">Looking for <code>micronaut-lab-relay</code> at 127.0.0.1:8788…</p>
+                </section>
+              </div>
+            </details>
+
+            <!-- Network -->
+            <details class="cp-group" id="cp-sec-network">
+              <summary><h3>Network</h3><span id="cp-sum-network" class="cp-badge">online</span><span class="trace-chevron">⌄</span></summary>
+              <div class="cp-body">
+                <section class="cp-sub">
+                  <h4 class="cp-subtitle">Outbound Policy</h4>
+                  <div class="cp-item" data-keywords="connectivity online offline">
+                    <label for="net-connectivity">Connectivity</label>
+                    <select id="net-connectivity">
+                      <option value="online">Online</option>
+                      <option value="offline">Offline</option>
+                    </select>
+                  </div>
+                  <div class="cp-item" data-keywords="allow all hosts allowlist">
+                    <label for="net-allow-all">Allow all outbound hosts</label>
+                    <input id="net-allow-all" type="checkbox" role="switch" checked>
+                  </div>
+                  <div class="cp-item cp-stack" data-keywords="allowed hosts allowlist domain">
+                    <label for="net-allowed-hosts">Allowed hosts (when switch is off)</label>
+                    <input id="net-allowed-hosts" type="text" spellcheck="false" placeholder="api.example.com, *.internal.local">
+                  </div>
+                </section>
+
+                <section class="cp-sub" data-keywords="redirect hosts rewrite">
+                  <h4 class="cp-subtitle">Redirect hosts <span id="hm-summary" class="cp-badge">0 active</span></h4>
+                  <ul id="hm-list" class="rule-list"></ul>
+                  <div class="cp-row"><button id="hm-add" class="cp-button" type="button">+ Add redirect</button></div>
+                </section>
+
+                <section class="cp-sub" data-keywords="endpoint mocks stub response json merge patch">
+                  <h4 class="cp-subtitle">Endpoint mocks <span id="em-summary" class="cp-badge">0 active</span></h4>
+                  <p class="cp-note warn">Debugging tool: matching outbound HTTP calls are answered locally by the lab instead of hitting the network.</p>
+                  <ul id="em-list" class="rule-list"></ul>
+                  <div class="cp-row"><button id="em-add" class="cp-button" type="button">+ Add mock</button></div>
+                </section>
+
+                <section class="cp-sub" data-keywords="blocked calls ignore host endpoint">
+                  <h4 class="cp-subtitle">Blocked calls <span id="bc-summary" class="cp-badge">0 active</span></h4>
+                  <p class="cp-note">Blocks matching outbound calls immediately before mocks or network.</p>
+                  <ul id="bc-list" class="rule-list"></ul>
+                  <div class="cp-row"><button id="bc-add" class="cp-button" type="button">+ Add block</button></div>
+                </section>
+              </div>
+            </details>
+
+            <!-- Execution -->
+            <details class="cp-group" id="cp-sec-execution">
+              <summary><h3>Execution</h3><span id="cp-sum-exec" class="cp-badge">strict</span><span class="trace-chevron">⌄</span></summary>
+              <div class="cp-body">
+                <section class="cp-sub">
+                  <h4 class="cp-subtitle">JVM &amp; Error Policy</h4>
+                  <div class="cp-item" data-keywords="tolerant strict missing api stub">
+                    <label for="exec-tolerant">Tolerant mode</label>
+                    <select id="exec-tolerant">
+                      <option value="off" selected>Off (strict)</option>
+                      <option value="void">Void methods only</option>
+                      <option value="primitives">Void &amp; primitives</option>
+                      <option value="all">All types</option>
+                    </select>
+                  </div>
+                  <div class="cp-item" data-keywords="instruction budget loop limit">
+                    <label for="exec-budget">Instruction budget</label>
+                    <input id="exec-budget" type="number" min="100000" max="500000000" step="1000000" value="25000000">
+                  </div>
+                  <div class="cp-item" data-keywords="memory heap object limit">
+                    <label for="exec-heap">Max heap objects</label>
+                    <input id="exec-heap" type="number" min="10000" max="5000000" step="50000" value="500000">
+                  </div>
+                  <p class="cp-note">In strict mode, any unimplemented JDK or Micronaut API fails by name. In tolerant mode, stubs are always counted and listed in diagnostics.</p>
+                  <div class="cp-row">
+                    <button id="controls-reset" class="cp-button" type="button">Restore defaults</button>
+                  </div>
+                </section>
+              </div>
+            </details>
+
+            <!-- Debugging -->
+            <details class="cp-group" id="cp-sec-debug">
+              <summary><h3>Debugging</h3><span id="cp-sum-debug" class="cp-badge">0 overrides</span><span class="trace-chevron">⌄</span></summary>
+              <div class="cp-body">
+                <section class="cp-sub" data-keywords="method returns override hook">
+                  <h4 class="cp-subtitle">Method returns <span id="ov-summary" class="cp-badge">0 active</span></h4>
+                  <p class="cp-note warn">Replaces a Java method's body with a constant return value or exception without modifying the JAR. Counted and logged on every hit.</p>
+                  <ul id="ov-list" class="rule-list"></ul>
+                  <div class="cp-row"><button id="ov-add" class="cp-button" type="button">+ Add override</button></div>
+                </section>
+              </div>
+            </details>
+
+            <p id="cp-filter-empty" class="cp-note" hidden>No control matches your search.</p>
+          </details>
+        </section>
+      </aside>
+
+      <!-- Main Service Workbench -->
+      <section class="preview" aria-label="Running Micronaut Service">
+        <div class="preview-bar">
+          <div class="preview-title"><span id="preview-name">Micronaut Service Workbench</span></div>
+          <button id="btn-restart" class="cp-button" type="button" disabled>Restart</button>
+          <button id="btn-stop" class="cp-button" type="button" disabled>Stop</button>
+          <button id="btn-copy-diag" class="cp-button" type="button">Copy diagnostics</button>
+          <button id="btn-summary" class="cp-button" type="button">Summary</button>
+          <span id="app-modified-chip" class="ready-chip modified" hidden>App modified · 0</span>
+          <a id="exposed-chip" class="ready-chip exposed" href="#" target="_blank" rel="noopener" hidden>Exposed · :8080</a>
+          <span id="runtime-badge" class="runtime-badge"><span></span> Inactive</span>
+        </div>
+
+        <div class="preview-stage" id="preview-stage">
+          <div id="empty-preview" class="empty-preview">
+            <div class="empty-preview-icon" aria-hidden="true">
+              <svg viewBox="0 0 32 32" width="28" height="28"><path d="M6.5 22.5V9.5L16 16l9.5-6.5v13h-3.4v-6.8L16 20l-6.1-4.3v6.8H6.5z" fill="var(--run)"/></svg>
+            </div>
+            <h2>Your Micronaut service starts here.</h2>
+            <p>Drop a real Micronaut 4 <code>.jar</code> or run a built-in example. Its JVM bytecode executes inside an isolated Web Worker, and the local relay exposes it as a live HTTP server on <code>127.0.0.1:&lt;port&gt;</code>.</p>
+            <div class="cp-row">
+              <button id="empty-demo-btn" class="cp-button primary" type="button">Run Micronaut Tasks Demo</button>
+              <button id="empty-calc-btn" class="cp-button" type="button">Run Calculator Demo</button>
+            </div>
+          </div>
+
+          <div id="workbench" class="workbench" hidden>
+            <div id="exposure-banner" class="exposure-banner">
+              <span class="exposure-dot" aria-hidden="true"></span>
+              <div class="exposure-info">
+                <strong id="exposure-title">Virtual EmbeddedServer running in browser Web Worker</strong>
+                <div id="exposure-detail"><span>Start the local relay (<code>npm run relay</code>) to expose this service on <code>127.0.0.1</code>.</span></div>
+              </div>
+              <div class="exposure-actions">
+                <button id="btn-copy-curl" class="cp-button" type="button">Copy curl</button>
+                <a id="btn-open-service" class="cp-button primary" href="#" target="_blank" rel="noopener" hidden>Open on machine ↗</a>
+              </div>
+            </div>
+
+            <div class="wb-split">
+              <section class="wb-panel" aria-label="Discovered Endpoints">
+                <div class="wb-panel-head">
+                  <h3>Endpoints</h3>
+                  <span id="endpoints-count" class="quiet-badge">0 routes</span>
+                </div>
+                <div id="endpoints-list" class="endpoints-list"></div>
+              </section>
+
+              <section class="wb-panel" aria-label="HTTP Tester">
+                <div class="wb-panel-head">
+                  <h3>HTTP Client</h3>
+                  <span id="tester-route-label" class="tester-res-meta">Select a route or enter any path</span>
+                </div>
+                <form id="tester-form" class="tester-bar">
+                  <select id="tester-method" aria-label="HTTP method">
+                    <option>GET</option>
+                    <option>POST</option>
+                    <option>PUT</option>
+                    <option>DELETE</option>
+                    <option>PATCH</option>
+                    <option>HEAD</option>
+                    <option>OPTIONS</option>
+                  </select>
+                  <input id="tester-path" type="text" value="/health" spellcheck="false" aria-label="Request path and query">
+                  <button id="tester-send" class="cp-button primary" type="submit">Send</button>
+                </form>
+                <div class="tester-req">
+                  <div class="tester-field">
+                    <label for="tester-headers">Headers (<code>Name: Value</code> per line)</label>
+                    <textarea id="tester-headers" spellcheck="false" placeholder="Accept: application/json&#10;X-Actor: raphael"></textarea>
+                  </div>
+                  <div class="tester-field">
+                    <label for="tester-body">Request Body (JSON / text)</label>
+                    <textarea id="tester-body" spellcheck="false" placeholder='{"title":"Deploy service","priority":"high"}'></textarea>
+                  </div>
+                </div>
+                <div class="tester-res">
+                  <div class="tester-res-head">
+                    <span id="res-status" class="status-pill">—</span>
+                    <span id="res-meta" class="tester-res-meta">No request sent yet</span>
+                    <div class="tester-res-tabs" role="group" aria-label="Response view">
+                      <button id="res-tab-body" type="button" aria-pressed="true">Body</button>
+                      <button id="res-tab-headers" type="button" aria-pressed="false">Headers</button>
+                    </div>
+                  </div>
+                  <pre id="res-output" class="tester-res-pre">Send a request to invoke the Micronaut controller bytecode in the Web Worker.</pre>
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <div id="error-panel" class="error-panel" role="alert" hidden>
+            <span class="error-icon">!</span>
+            <h2 id="error-title">Could not run JAR</h2>
+            <p id="error-message"></p>
+            <pre id="error-detail" hidden></pre>
+            <div class="cp-row" style="margin-top:14px">
+              <button id="error-close" class="cp-button" type="button">Close</button>
+              <button id="error-copy" class="cp-button primary" type="button">Copy diagnostics</button>
+              <button id="error-summary" class="cp-button" type="button">Show summary</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="status-bar">
+          <span class="status-message"><i id="status-dot"></i><span id="status-text" role="status" aria-live="polite">Waiting for a Micronaut JAR</span></span>
+          <div id="operation-panel" class="operation-panel" hidden>
+            <strong id="operation-message">Loading JAR…</strong>
+            <progress id="operation-progress" max="1" value="0"></progress>
+            <button id="cancel-operation" class="cp-button" type="button">Cancel</button>
+          </div>
+          <span id="memory-meter" class="memory-meter" hidden></span>
+          <span id="execution-engine" class="engine-label">JVM Bytecode VM · Web Worker</span>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Bottom Tool Dock -->
+  <div id="tool-dock" class="tool-dock" role="region" aria-label="Diagnostic tools">
+    <div id="tool-dock-panel" class="tool-dock-panel" hidden>
+      <div id="tool-dock-handle" class="tool-dock-handle" role="separator" aria-orientation="horizontal" aria-label="Resize panel"></div>
+      <div class="tool-dock-head">
+        <strong id="dock-title">Execution log</strong>
+        <div class="dock-tools">
+          <button id="dock-hide" class="cp-button" type="button" title="Hide panel (Esc)">Hide ▾</button>
+        </div>
+      </div>
+      <div class="tool-dock-body">
+        <!-- Execution Log -->
+        <div id="pane-trace" class="dock-pane" hidden>
+          <div class="dock-toolbar">
+            <button id="trace-clear" class="cp-button" type="button">Clear</button>
+            <button id="trace-copy-diag" class="cp-button" type="button">Copy diagnostics</button>
+            <button id="trace-show-summary" class="cp-button" type="button">Summary</button>
+          </div>
+          <pre id="trace-output" class="dock-scroll" style="margin:0">The execution trace will appear here.</pre>
+        </div>
+
+        <!-- Console / SLF4J Logs -->
+        <div id="pane-logs" class="dock-pane" hidden>
+          <div class="dock-toolbar">
+            <input id="log-filter" type="search" placeholder="Filter by logger or text">
+            <select id="log-level" aria-label="Minimum level">
+              <option value="V">V Verbose</option>
+              <option value="D">D Debug</option>
+              <option value="I" selected>I Info</option>
+              <option value="W">W Warning</option>
+              <option value="E">E Error</option>
+            </select>
+            <label style="font-size:12px"><input id="log-autoscroll" type="checkbox" checked> Scroll</label>
+            <button id="log-clear" class="cp-button" type="button">Clear</button>
+            <button id="log-save" class="cp-button" type="button">Save .log</button>
+          </div>
+          <div id="log-lines" class="dock-scroll" role="log"></div>
+        </div>
+
+        <!-- Network -->
+        <div id="pane-network" class="dock-pane" hidden>
+          <div class="dock-toolbar">
+            <input id="net-filter" type="search" placeholder="Filter by path, host or method">
+            <select id="net-cat" aria-label="Category filter">
+              <option value="all">All traffic</option>
+              <option value="inbound">Inbound (Service)</option>
+              <option value="outbound">Outbound (HttpClient)</option>
+              <option value="ok">2xx</option>
+              <option value="fail">4xx / 5xx</option>
+              <option value="mocked">Mocked</option>
+              <option value="blocked">Blocked by you</option>
+              <option value="error">Errors</option>
+            </select>
+            <button id="net-clear" class="cp-button" type="button">Clear</button>
+            <button id="net-export-har" class="cp-button" type="button">Save HAR 1.2</button>
+          </div>
+          <div class="dock-scroll" style="padding:0">
+            <table class="net-table">
+              <thead><tr><th>Time</th><th>Dir</th><th>Method</th><th>Target</th><th>Status</th><th>Outcome</th><th>ms</th><th>Actions</th></tr></thead>
+              <tbody id="net-rows"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Beans & Config -->
+        <div id="pane-beans" class="dock-pane" hidden>
+          <div class="dock-scroll beans-grid">
+            <div>
+              <h4 class="cp-subtitle">Micronaut Beans</h4>
+              <table class="net-table"><thead><tr><th>Class</th><th>Annotations</th></tr></thead><tbody id="beans-rows"></tbody></table>
+            </div>
+            <div>
+              <h4 class="cp-subtitle">Resolved Properties</h4>
+              <table class="net-table"><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody id="props-rows"></tbody></table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Code Browser -->
+        <div id="pane-code" class="dock-pane" hidden>
+          <div class="dock-toolbar">
+            <input id="code-filter" type="search" placeholder="Filter classes or resources">
+            <label style="font-size:12px"><input id="code-show-libs" type="checkbox"> Include library classes</label>
+            <span id="code-stats" class="tester-res-meta"></span>
+          </div>
+          <div class="code-split" style="flex:1;min-height:0">
+            <div id="code-tree" class="code-tree"></div>
+            <pre id="code-view" class="code-view">Open a JAR and select a .class or resource to inspect its bytecode and annotations.</pre>
+          </div>
+        </div>
+
+        <!-- Examples -->
+        <div id="pane-examples" class="dock-pane" hidden>
+          <div id="examples-grid" class="examples-grid"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="tool-dock-bar" role="toolbar" aria-label="Diagnostic tools">
+      <button class="dock-btn" data-pane="trace" type="button">Execution log <span id="dock-count-trace" class="dock-count">0</span></button>
+      <button class="dock-btn" data-pane="logs" type="button">Console <span id="dock-count-logs" class="dock-count">0</span></button>
+      <button class="dock-btn" data-pane="network" type="button">Network <span id="dock-count-network" class="dock-count">0</span></button>
+      <button class="dock-btn" data-pane="beans" type="button">Beans &amp; Config <span id="dock-count-beans" class="dock-count">0</span></button>
+      <button class="dock-btn" data-pane="code" type="button">Code <span id="dock-count-code" class="dock-count">—</span></button>
+      <button class="dock-btn" data-pane="examples" type="button">Examples <span id="dock-count-examples" class="dock-count">4</span></button>
+    </div>
+  </div>
+
+  <!-- Rule Editor Modal (used for Endpoint Mocks, Blocks, Redirects, Method Overrides) -->
+  <div id="rule-modal" class="scrim" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="rule-modal-title">
+      <div class="modal-head">
+        <h2 id="rule-modal-title">Add rule</h2>
+        <button id="rule-modal-close" class="cp-button" type="button" aria-label="Close">×</button>
+      </div>
+      <form id="rule-modal-form"></form>
+    </div>
+  </div>
+
+  <!-- Summary Overlay -->
+  <div id="summary-overlay" class="summary-overlay" role="dialog" aria-label="Diagnostics summary" hidden>
+    <div class="summary-bar">
+      <button id="summary-copy" class="cp-button primary" type="button">Copy full diagnostics</button>
+      <button id="summary-close" class="cp-button" type="button">Close (Esc)</button>
+    </div>
+    <pre id="summary-text"></pre>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

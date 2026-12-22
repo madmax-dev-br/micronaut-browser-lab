@@ -1,0 +1,5 @@
+micronaut:
+  application:
+    name: micronaut-calculator-demo
+  server:
+    port: 8082

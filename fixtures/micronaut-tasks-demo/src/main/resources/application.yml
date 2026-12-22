@@ -1,0 +1,10 @@
+micronaut:
+  application:
+    name: micronaut-tasks-demo
+  server:
+    port: 8080
+
+app:
+  greeting: Hello from Micronaut
+  environment: lab-browser
+  upstream-url: https://api.example.invalid/v1/status

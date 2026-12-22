@@ -1,0 +1,23 @@
+{
+  "name": "micronaut-browser-lab",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Run real Micronaut JARs inside the browser Web Worker and expose the functional HTTP service on the local machine via a companion relay.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build:fixtures": "bash fixtures/build-fixtures.sh",
+    "build": "node scripts/build-web.mjs",
+    "serve": "node scripts/serve.mjs",
+    "relay": "node relay/src/relay.cjs",
+    "start": "node relay/scripts/start.mjs",
+    "test": "node --test tests/*.test.mjs relay/test/*.test.cjs",
+    "test:unit": "node --test tests/jar-reader.test.mjs tests/jvm-core.test.mjs tests/micronaut-runtime.test.mjs",
+    "test:relay": "node --test relay/test/*.test.cjs tests/e2e-relay-machine.test.mjs",
+    "check:oracle": "node scripts/check-oracle.mjs",
+    "check": "node --check src/worker.js && node --check src/ui/app.js && node --check relay/src/relay.cjs && node --check relay/src/service-bridge.cjs"
+  }
+}
