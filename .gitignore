@@ -6,3 +6,5 @@ fixtures/*/build/
 fixtures/*/.gradle/
 fixtures/jars/
 .work/
+.local-jdk/
+agent/build/

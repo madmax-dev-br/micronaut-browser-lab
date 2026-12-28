@@ -3,27 +3,34 @@
 // Micronaut Browser Lab Relay: local companion service on 127.0.0.1:8788 (modeled on apk-lab-relay).
 //
 // 1. Inbound Service Bridge (ws://127.0.0.1:8788/service):
-//    While a Micronaut Browser Lab page has a JAR running, exposes its Micronaut HTTP service directly on this
-//    machine at http://127.0.0.1:<servicePort> (default 8080, or the port configured by the JAR / Controls).
-//    Any tool on this machine (curl, browser, Postman, frontend app) can call it as a real local Micronaut server!
-// 2. Outbound CORS-free HTTP Relay (http://127.0.0.1:8788/?url=...):
+//    While a Micronaut Browser Lab page has a JAR running in the Web Worker, exposes its Micronaut HTTP service
+//    directly on this machine at http://127.0.0.1:<servicePort>.
+// 2. Local OpenJDK 21 Engine (ws://127.0.0.1:8788/local-java + /local-java/*):
+//    Manages project-local OpenJDK 21 (.local-jdk/), executes Micronaut JARs locally with our DI mocking &
+//    introspection agent + JDWP debugger, and exposes the service on 127.0.0.1:<servicePort> via an HTTP tap proxy.
+// 3. Outbound CORS-free HTTP Relay (http://127.0.0.1:8788/?url=...):
 //    Lets outbound HttpClient calls made by the Micronaut JAR reach any server without browser CORS errors.
-// 3. Status Page (http://127.0.0.1:8788/):
-//    Live dashboard showing the exposed machine URL, routes, and recent inbound/outbound requests.
+// 4. Status Page (http://127.0.0.1:8788/):
+//    Live dashboard showing the exposed machine URL, local Java runtime status, routes, and recent requests.
 //
 // Security: listens on 127.0.0.1 only, enforces an explicit Origin allowlist on HTTP and WebSocket upgrades,
-// protects the status page against DNS rebinding, and stores nothing on disk.
+// protects the status page against DNS rebinding, and stores no request/response payloads on disk.
 
+const { createHash } = require('node:crypto');
 const http = require('node:http');
 const https = require('node:https');
-const { createServiceBridge } = require('./service-bridge.cjs');
+const { createServiceBridge, wsFrame, wsDecoder } = require('./service-bridge.cjs');
+const { createJdkManager } = require('./jdk-manager.cjs');
+const { createJavaRunner } = require('./java-runner.cjs');
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const RELAY_NAME = 'micronaut-lab-relay';
 const DEFAULT_PORT = 8788;
 const DEFAULT_SERVICE_PORT = 8080;
 const RECENT_LIMIT = 50;
 const MAX_BODY = 32 * 1024 * 1024;
+const MAX_JAR_UPLOAD_BYTES = 256 * 1024 * 1024;
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 const DEFAULT_ORIGINS = [
   'http://127.0.0.1:8772',
@@ -41,6 +48,10 @@ const HOP_BY_HOP = new Set([
 ]);
 const FROM_BROWSER = new Set(['origin', 'referer', 'cookie', 'accept-encoding', 'user-agent']);
 const RESPONSE_DROP = new Set(['transfer-encoding', 'connection', 'keep-alive', 'set-cookie']);
+
+function acceptKey(secKey) {
+  return createHash('sha1').update(secKey + WS_GUID).digest('base64');
+}
 
 function statusPageHtml({ port }) {
   return `<!doctype html>
@@ -82,9 +93,13 @@ function statusPageHtml({ port }) {
       <div id="svc-info"><p class="muted">Open Micronaut Browser Lab and run a JAR. This relay will bind the local HTTP port automatically.</p></div>
     </section>
     <section class="card">
+      <h2>Local Java (OpenJDK 21 + JDWP)</h2>
+      <div id="java-info"><p class="muted">Checking local OpenJDK 21…</p></div>
+    </section>
+    <section class="card">
       <h2>Relay Control Address</h2>
       <div class="url" style="color:var(--ink)">http://127.0.0.1:${port}</div>
-      <p class="muted" style="margin:8px 0 0">Listening on loopback only. Allowed browser lab origins can expose services on this machine and relay outbound HTTP without CORS.</p>
+      <p class="muted" style="margin:8px 0 0">Listening on loopback only. Allowed browser lab origins can expose services on this machine, run local OpenJDK 21 + JDWP, and relay outbound HTTP without CORS.</p>
     </section>
   </div>
   <section class="card" style="margin-bottom:16px">
@@ -92,7 +107,7 @@ function statusPageHtml({ port }) {
     <div id="routes"><p class="muted">No active routes.</p></div>
   </section>
   <section class="card">
-    <h2>Recent Requests (Machine → Browser JAR &amp; Outbound Relay)</h2>
+    <h2>Recent Requests</h2>
     <div id="recent"><p class="muted">No traffic yet.</p></div>
   </section>
 </main>
@@ -101,16 +116,23 @@ async function refresh() {
   try {
     const s = await (await fetch('/status.json', { cache: 'no-store' })).json();
     const b = s.bridge || {};
+    const lj = s.localJava || {};
+    const ljSess = lj.session || null;
     const pill = document.getElementById('bridge-pill');
-    if (b.active) {
-      pill.textContent = 'Exposed · ' + b.serviceUrl;
+
+    const activeSvc = (ljSess && ljSess.running)
+      ? { serviceUrl: ljSess.serviceUrl, appName: ljSess.appName, routes: ljSess.routes || [], mode: 'Local Java' }
+      : (b.active ? { serviceUrl: b.serviceUrl, appName: b.appName, routes: b.routes || [], mode: 'Browser VM' } : null);
+
+    if (activeSvc) {
+      pill.textContent = activeSvc.mode + ' · ' + activeSvc.serviceUrl;
       pill.className = 'pill ok';
-      const firstGet = (b.routes || []).find(r => r.httpMethod === 'GET' && !r.uri.includes('{'));
+      const firstGet = (activeSvc.routes || []).find(r => r.httpMethod === 'GET' && !r.uri.includes('{'));
       const samplePath = firstGet ? firstGet.uri : '/health';
       document.getElementById('svc-info').innerHTML =
-        '<div class="url"><a href="' + b.serviceUrl + samplePath + '" target="_blank" style="color:inherit">' + b.serviceUrl + '</a></div>' +
-        '<p class="muted" style="margin:6px 0 0">App: <b>' + (b.appName || '-') + '</b> · ' + (b.routes || []).length + ' routes</p>' +
-        '<pre>curl -i ' + b.serviceUrl + samplePath + '</pre>';
+        '<div class="url"><a href="' + activeSvc.serviceUrl + samplePath + '" target="_blank" style="color:inherit">' + activeSvc.serviceUrl + '</a></div>' +
+        '<p class="muted" style="margin:6px 0 0">App: <b>' + (activeSvc.appName || '-') + '</b> · ' + activeSvc.mode + ' · ' + (activeSvc.routes || []).length + ' routes</p>' +
+        '<pre>curl -i ' + activeSvc.serviceUrl + samplePath + '</pre>';
     } else if (b.connected) {
       pill.textContent = 'Lab connected (idle)';
       pill.className = 'pill';
@@ -120,16 +142,29 @@ async function refresh() {
       pill.className = 'pill';
       document.getElementById('svc-info').innerHTML = '<p class="muted">Open Micronaut Browser Lab and run a JAR.</p>';
     }
+
+    const javaEl = document.getElementById('java-info');
+    if (lj.downloading) {
+      javaEl.innerHTML = '<div class="url" style="color:var(--amber)">Downloading… ' + Math.round((lj.progress || 0) * 100) + '%</div><p class="muted">' + (lj.detail || '') + '</p>';
+    } else if (lj.available) {
+      javaEl.innerHTML = '<div class="url">OpenJDK ' + (lj.version || '21') + '</div><p class="muted">Source: <b>' + lj.source + '</b> · Agent: ' + (lj.agentReady ? 'ready' : 'will build on start') + '</p>';
+    } else {
+      javaEl.innerHTML = '<p class="muted">Not installed. Click <b>Download local Java</b> in the lab UI or run <code>node scripts/download-jdk.mjs</code>.</p>';
+    }
+
     const routesEl = document.getElementById('routes');
-    if (b.routes && b.routes.length) {
+    const routeList = activeSvc ? activeSvc.routes : [];
+    if (routeList && routeList.length) {
       routesEl.innerHTML = '<table><thead><tr><th>Method</th><th>URI</th></tr></thead><tbody>' +
-        b.routes.map(r => '<tr><td>' + r.httpMethod + '</td><td>' + r.uri + '</td></tr>').join('') +
+        routeList.map(r => '<tr><td>' + r.httpMethod + '</td><td>' + r.uri + '</td></tr>').join('') +
         '</tbody></table>';
     } else {
       routesEl.innerHTML = '<p class="muted">No active routes.</p>';
     }
+
     const all = [
       ...(b.recent || []).map(x => ({ ...x, dir: 'INBOUND' })),
+      ...((ljSess && ljSess.recent) || []).map(x => ({ ...x, dir: 'LOCAL-JAVA' })),
       ...(s.recentOutbound || []).map(x => ({ ...x, dir: 'OUTBOUND' })),
     ].sort((a, b2) => b2.at - a.at).slice(0, 30);
     const recEl = document.getElementById('recent');
@@ -234,6 +269,9 @@ function createRelay({
   defaultServicePort = DEFAULT_SERVICE_PORT,
   strictPort = false,
   timeoutMs = 30000,
+  jdkManager: customJdkManager = null,
+  localJdkDir = undefined,
+  allowSystemFallback = true,
 } = {}) {
   const allowed = new Set(origins.map((o) => o.replace(/\/$/, '')));
   const recentOutbound = [];
@@ -243,6 +281,192 @@ function createRelay({
   };
 
   const bridge = createServiceBridge({ defaultServicePort, strictPort, requestTimeoutMs: timeoutMs });
+  const jdkManager = customJdkManager || createJdkManager({ localJdkDir, allowSystemFallback });
+  const javaRunner = createJavaRunner({ jdkManager, defaultServicePort, strictPort, requestTimeoutMs: timeoutMs });
+
+  let activeLocalJavaWs = null; // { socket, sendJson }
+
+  function localJavaStatus() {
+    const st = jdkManager.getStatus();
+    return {
+      available: st.available,
+      localInstalled: st.localInstalled,
+      downloading: st.downloading,
+      progress: st.progress,
+      detail: st.detail,
+      version: st.version,
+      source: st.source,
+      agentReady: st.agentReady,
+      running: javaRunner.isRunning(),
+      error: st.error || null,
+      session: javaRunner.getSessionInfo(),
+    };
+  }
+
+  function handleLocalJavaWsUpgrade(req, socket, head) {
+    const secKey = req.headers['sec-websocket-key'];
+    if (!secKey) {
+      socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n'
+      + 'Upgrade: websocket\r\n'
+      + 'Connection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${acceptKey(secKey)}\r\n\r\n`
+    );
+
+    const sendJson = (obj) => {
+      if (!socket.destroyed) socket.write(wsFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8')));
+    };
+
+    if (activeLocalJavaWs) {
+      try { activeLocalJavaWs.sendJson({ t: 'stopped', code: 0, signal: 'REPLACED' }); } catch { /* ignore */ }
+      try { activeLocalJavaWs.socket.end(wsFrame(0x8, Buffer.alloc(0))); } catch { /* ignore */ }
+    }
+
+    const wsSess = { socket, sendJson };
+    activeLocalJavaWs = wsSess;
+
+    const decode = wsDecoder();
+    const processChunk = (chunk) => {
+      let frames;
+      try { frames = decode(chunk); } catch {
+        socket.destroy();
+        return;
+      }
+      for (const f of frames) {
+        if (f.opcode === 0x8) {
+          socket.end(wsFrame(0x8, Buffer.alloc(0)));
+          return;
+        }
+        if (f.opcode === 0x9) {
+          socket.write(wsFrame(0xa, f.payload));
+          continue;
+        }
+        if (f.opcode === 0x1) {
+          let msg;
+          try { msg = JSON.parse(f.payload.toString('utf8')); } catch { continue; }
+          onLocalJavaWsMessage(wsSess, msg);
+        }
+      }
+    };
+
+    socket.on('data', processChunk);
+    if (head && head.length) processChunk(head);
+
+    const onDisconnect = () => {
+      if (activeLocalJavaWs === wsSess) {
+        activeLocalJavaWs = null;
+        javaRunner.stopSession({ deleteJar: true }).catch(() => {});
+      }
+    };
+    socket.on('close', onDisconnect);
+    socket.on('error', onDisconnect);
+  }
+
+  async function onLocalJavaWsMessage(wsSess, msg) {
+    if (activeLocalJavaWs !== wsSess) return;
+
+    if (msg.t === 'start') {
+      try {
+        await javaRunner.startSession({
+          uploadId: msg.uploadId,
+          fileName: msg.fileName,
+          config: msg.config || {},
+          debugAttach: Boolean(msg.debugAttach),
+          breakpoints: Array.isArray(msg.breakpoints) ? msg.breakpoints : [],
+          onEvent: (ev) => {
+            if (activeLocalJavaWs === wsSess) wsSess.sendJson(ev);
+          },
+        });
+      } catch (err) {
+        if (activeLocalJavaWs === wsSess) {
+          wsSess.sendJson({
+            t: 'error',
+            error: {
+              name: err?.name || 'LocalJavaError',
+              message: err?.message || String(err),
+              stack: err?.stack || '',
+              javaStack: err?.javaStack || null,
+            },
+          });
+        }
+      }
+      return;
+    }
+
+    if (msg.t === 'stop') {
+      await javaRunner.stopSession({ deleteJar: true }).catch(() => {});
+      if (activeLocalJavaWs === wsSess) {
+        wsSess.sendJson({ t: 'stopped', code: 0, signal: null });
+      }
+      return;
+    }
+
+    if (msg.t === 'http_req') {
+      try {
+        const res = await javaRunner.handleHttpRequest(msg);
+        if (activeLocalJavaWs === wsSess) {
+          wsSess.sendJson({
+            t: 'http_res',
+            id: msg.id,
+            status: res.status,
+            statusText: res.statusText,
+            headers: res.headers,
+            bodyBase64: res.bodyBase64,
+            durationMs: res.durationMs,
+          });
+        }
+      } catch (err) {
+        if (activeLocalJavaWs === wsSess) {
+          const payload = JSON.stringify({ error: 'LOCAL_JAVA_HTTP_ERROR', message: err?.message || String(err) });
+          wsSess.sendJson({
+            t: 'http_res',
+            id: msg.id,
+            status: 502,
+            statusText: 'Bad Gateway',
+            headers: { 'Content-Type': 'application/json' },
+            bodyBase64: Buffer.from(payload, 'utf8').toString('base64'),
+            durationMs: 0,
+          });
+        }
+      }
+      return;
+    }
+
+    if (msg.t === 'debug_cmd') {
+      try {
+        const result = await javaRunner.handleDebugCommand(msg.cmd, msg.args || {});
+        if (activeLocalJavaWs === wsSess) {
+          wsSess.sendJson({ t: 'debug_res', id: msg.id, result });
+        }
+      } catch (err) {
+        if (activeLocalJavaWs === wsSess) {
+          wsSess.sendJson({
+            t: 'debug_res',
+            id: msg.id,
+            error: {
+              code: err?.code || 'debug-error',
+              message: err?.message || String(err),
+            },
+          });
+        }
+      }
+      return;
+    }
+
+    if (msg.t === 'update_mocks') {
+      javaRunner.updateMocks(msg.classMocks, msg.methodOverrides);
+      return;
+    }
+
+    if (msg.t === 'update_network') {
+      javaRunner.updateNetwork(msg.network);
+    }
+  }
 
   const isOriginAllowed = (origin) => {
     if (!origin) return false;
@@ -278,6 +502,7 @@ function createRelay({
           version: VERSION,
           port: server.address()?.port || port,
           bridge: bridge.status(),
+          localJava: localJavaStatus(),
           recentOutbound,
         }));
       }
@@ -296,7 +521,7 @@ function createRelay({
       return res.end();
     }
 
-    // Origin check for /hello and outbound relay
+    // Origin check for /hello, /local-java/*, and outbound relay
     if (!isOriginAllowed(origin)) {
       res.statusCode = 403;
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -307,13 +532,80 @@ function createRelay({
     if (url.pathname === '/hello') {
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Content-Type', 'application/json');
+      const lj = localJavaStatus();
       return res.end(JSON.stringify({
         relay: RELAY_NAME,
         version: VERSION,
-        features: ['outbound-http', 'service-bridge'],
+        features: ['outbound-http', 'service-bridge', 'local-java'],
         defaultServicePort,
         bridge: bridge.status(),
+        localJava: {
+          available: lj.available,
+          localInstalled: lj.localInstalled,
+          downloading: lj.downloading,
+          progress: lj.progress,
+          detail: lj.detail,
+          version: lj.version,
+          source: lj.source,
+          agentReady: lj.agentReady,
+          running: lj.running,
+          session: lj.session,
+        },
       }));
+    }
+
+    if (url.pathname === '/local-java/status' && req.method === 'GET') {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify(localJavaStatus()));
+    }
+
+    if (url.pathname === '/local-java/download' && req.method === 'POST') {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/json');
+      const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
+      jdkManager.startDownload({ force });
+      return res.end(JSON.stringify({ ok: true, status: localJavaStatus() }));
+    }
+
+    if (url.pathname === '/local-java/upload' && req.method === 'POST') {
+      const fileName = req.headers['x-file-name'] ? decodeURIComponent(String(req.headers['x-file-name'])) : 'app.jar';
+      const chunks = [];
+      let total = 0;
+      let tooBig = false;
+      req.on('data', (c) => {
+        total += c.length;
+        if (total > MAX_JAR_UPLOAD_BYTES) {
+          tooBig = true;
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
+      req.on('end', () => {
+        if (tooBig) {
+          res.statusCode = 413;
+          res.setHeader('Content-Type', 'application/json');
+          return res.end(JSON.stringify({ ok: false, error: 'JAR upload exceeds 256 MiB limit' }));
+        }
+        if (total === 0) {
+          res.statusCode = 400;
+          res.setHeader('Content-Type', 'application/json');
+          return res.end(JSON.stringify({ ok: false, error: 'Empty JAR upload body' }));
+        }
+        try {
+          const buf = Buffer.concat(chunks);
+          const info = javaRunner.storeUpload(buf, fileName);
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Content-Type', 'application/json');
+          return res.end(JSON.stringify({ ok: true, ...info }));
+        } catch (err) {
+          res.statusCode = 500;
+          res.setHeader('Content-Type', 'application/json');
+          return res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
     }
 
     if (url.pathname === '/' && url.searchParams.has('url')) {
@@ -337,12 +629,23 @@ function createRelay({
       bridge.handleUpgrade(req, socket, head);
       return;
     }
+    if (url.pathname === '/local-java') {
+      handleLocalJavaWsUpgrade(req, socket, head);
+      return;
+    }
     socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
     socket.destroy();
   });
 
   server.bridge = bridge;
+  server.jdkManager = jdkManager;
+  server.javaRunner = javaRunner;
   server.closeAll = async () => {
+    if (activeLocalJavaWs) {
+      try { activeLocalJavaWs.socket.destroy(); } catch { /* ignore */ }
+      activeLocalJavaWs = null;
+    }
+    await javaRunner.close();
     await bridge.close();
     await new Promise((resolve) => server.close(() => resolve()));
   };
@@ -382,9 +685,11 @@ if (require.main === module) {
   const server = createRelay(opts);
   server.listen(opts.port, '127.0.0.1', () => {
     const addr = server.address();
+    const lj = server.jdkManager.getStatus();
     console.log(`[${RELAY_NAME} v${VERSION}]`);
     console.log(`  Status page:    http://127.0.0.1:${addr.port}/`);
     console.log(`  Service bridge: ws://127.0.0.1:${addr.port}/service (default exposed port :${opts.defaultServicePort})`);
+    console.log(`  Local Java:     ws://127.0.0.1:${addr.port}/local-java (${lj.available ? `OpenJDK ${lj.version} via ${lj.source}` : 'not installed'})`);
     console.log(`  Waiting for Micronaut Browser Lab page…`);
   });
   const shutdown = () => {
