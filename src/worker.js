@@ -182,6 +182,9 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined,
     if (!runtime || !runtime.started) {
       throw new Error('Micronaut service is not running');
     }
+    if (dbg?.attached && dbg.held.size > 0) {
+      throw new DebuggerError('debugger-paused', 'VM is paused in the debugger; resume execution before sending another HTTP request.');
+    }
     const res = await runtime.handleHttpRequest(req);
     onEvent({
       type: 'network',

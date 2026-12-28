@@ -46,6 +46,7 @@ export class MicronautWorkerClient {
         const ev = msg.event;
         if (ev?.type === 'debug-event') {
           this._handleDebugMessage({ type: 'debug-event', event: ev.event });
+          if (this.onDebugEvent) return;
         }
         this.onEvent(ev);
         return;

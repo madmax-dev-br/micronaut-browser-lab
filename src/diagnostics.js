@@ -39,10 +39,15 @@ export function buildDiagnosticsReport({
     const bpCount = Array.isArray(debuggerState.breakpoints)
       ? debuggerState.breakpoints.length
       : (Number(debuggerState.breakpointCount) || 0);
-    const heldCount = Array.isArray(debuggerState.held) ? debuggerState.held.length : 0;
+    const heldCount = Array.isArray(debuggerState.held)
+      ? debuggerState.held.length
+      : Array.isArray(debuggerState.stops) && debuggerState.stops.length
+        ? debuggerState.stops.length
+        : (debuggerState.held ? 1 : 0);
+    const inPlace = Boolean(debuggerState.inPlace ?? (debuggerState.channel && debuggerState.paused));
     lines.push(
       `Debugger: ${debuggerState.attached ? 'attached' : 'detached'}`
-      + ` (engine=${debuggerState.engine || engine || 'browser-js'}, paused=${Boolean(debuggerState.paused)}, held=${heldCount}, inPlace=${Boolean(debuggerState.inPlace)}, breakpoints=${bpCount})`
+      + ` (engine=${debuggerState.engine || engine || 'browser-js'}, paused=${Boolean(debuggerState.paused)}, held=${heldCount}, inPlace=${inPlace}, breakpoints=${bpCount})`
     );
   }
   if (relayState) {
@@ -50,7 +55,18 @@ export function buildDiagnosticsReport({
     lines.push(`Machine Endpoint: ${relayState.serviceUrl || 'not exposed'}`);
   }
   if (memory) {
-    lines.push(`Memory: ${memory.heapObjects.toLocaleString()} / ${memory.maxHeapObjects.toLocaleString()} objects (~${formatBytes(memory.estimatedHeapBytes)}), ${memory.loadedClasses} loaded classes, ${memory.instructions.toLocaleString()} instructions`);
+    if (Number.isFinite(memory.heapObjects)) {
+      const maxObjs = Number.isFinite(memory.maxHeapObjects) ? memory.maxHeapObjects.toLocaleString() : '?';
+      const est = Number.isFinite(memory.estimatedHeapBytes) ? formatBytes(memory.estimatedHeapBytes) : '0 B';
+      const loaded = memory.loadedClasses ?? 0;
+      const insns = Number.isFinite(memory.instructions) ? memory.instructions.toLocaleString() : '0';
+      lines.push(`Memory: ${memory.heapObjects.toLocaleString()} / ${maxObjs} objects (~${est}), ${loaded} loaded classes, ${insns} instructions`);
+    } else if (Number.isFinite(memory.usedHeapBytes) || Number.isFinite(memory.maxHeapBytes)) {
+      const used = formatBytes(memory.usedHeapBytes || 0);
+      const max = Number.isFinite(memory.maxHeapBytes) ? formatBytes(memory.maxHeapBytes) : 'unbounded';
+      const loaded = memory.loadedClasses !== undefined ? `, ${memory.loadedClasses} loaded classes` : '';
+      lines.push(`Memory: ${used} / ${max} heap${loaded}`);
+    }
   }
 
   if (lastError) {
@@ -141,7 +157,13 @@ export function buildCompactSummary(data) {
   out.push(`SERVICE: ${data.appName || '-'} · port ${data.port} · exposed=${data.relayState?.serviceUrl || 'none'}`);
   out.push(`ROUTES: ${data.routes?.length || 0} · BEANS: ${data.beans?.length || 0} · TOLERANT: ${data.tolerantMode}`);
   if (data.memory) {
-    out.push(`MEMORY: ${data.memory.heapObjects}/${data.memory.maxHeapObjects} objs (~${formatBytes(data.memory.estimatedHeapBytes)})`);
+    if (Number.isFinite(data.memory.heapObjects)) {
+      out.push(`MEMORY: ${data.memory.heapObjects}/${data.memory.maxHeapObjects ?? '?'} objs (~${formatBytes(data.memory.estimatedHeapBytes || 0)})`);
+    } else if (Number.isFinite(data.memory.usedHeapBytes) || Number.isFinite(data.memory.maxHeapBytes)) {
+      const used = formatBytes(data.memory.usedHeapBytes || 0);
+      const max = Number.isFinite(data.memory.maxHeapBytes) ? formatBytes(data.memory.maxHeapBytes) : 'unbounded';
+      out.push(`MEMORY: ${used} / ${max} heap${data.memory.loadedClasses !== undefined ? ` (${data.memory.loadedClasses} classes)` : ''}`);
+    }
   }
   const activeMocks = (data.classMocks || []).filter((m) => m && m.enabled !== false);
   if (activeMocks.length) {

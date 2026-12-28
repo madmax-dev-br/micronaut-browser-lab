@@ -308,4 +308,26 @@ test('config-bundle validates execution.engine and debugging.classMocks (backwar
   assert.match(compact, /ENGINE: browser-js \(Java 21\.0\.12-lab\)/);
   assert.match(compact, /CLASS MOCKS: 1/);
   assert.match(compact, /DEBUGGER: attached \(paused, breakpoints=1\)/);
+
+  // Local Java memory shape (usedHeapBytes/maxHeapBytes/loadedClasses without heapObjects/instructions)
+  // + debuggerController.state() shape (boolean held, channel, stops)
+  const localDiagInput = {
+    status: 'running',
+    engine: 'local-java',
+    javaVersion: '21.0.5',
+    appName: 'demo',
+    port: 8080,
+    tolerantMode: 'off',
+    memory: { usedHeapBytes: 32 * 1024 * 1024, maxHeapBytes: 512 * 1024 * 1024, loadedClasses: 1420 },
+    classMocks: def.debugging.classMocks,
+    debuggerState: { attached: true, engine: 'local-java', paused: true, held: true, channel: true, stops: [{ thread: '1' }], breakpoints: [{ id: 'bp1' }] },
+  };
+  const localReport = buildDiagnosticsReport(localDiagInput);
+  assert.match(localReport, /Engine: local-java \(Java 21\.0\.5\)/);
+  assert.match(localReport, /Memory: 32\.00 MiB \/ 512\.00 MiB heap, 1420 loaded classes/);
+  assert.match(localReport, /Debugger: attached \(engine=local-java, paused=true, held=1, inPlace=true, breakpoints=1\)/);
+
+  const localCompact = buildCompactSummary(localDiagInput);
+  assert.match(localCompact, /ENGINE: local-java \(Java 21\.0\.5\)/);
+  assert.match(localCompact, /MEMORY: 32\.00 MiB \/ 512\.00 MiB heap \(1420 classes\)/);
 });

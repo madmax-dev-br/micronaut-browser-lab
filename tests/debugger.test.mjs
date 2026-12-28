@@ -135,6 +135,12 @@ test('Breakpoints (line, location, entry, exit), conditions, hitConditions, logp
   assert.equal(pauseEv.location.methodName, 'primes');
   assert.equal(pauseEv.location.line, 76);
 
+  // Concurrent HTTP requests while paused MUST fail with code 'debugger-paused'
+  await assert.rejects(
+    () => session.handleRequest({ method: 'GET', path: '/calc/health' }),
+    (err) => err.code === 'debugger-paused'
+  );
+
   // Verify frames & locals & threads
   const threads = await session.debug('threads');
   assert.equal(threads.length, 1);
@@ -492,8 +498,10 @@ test('MicronautWorkerClient end-to-end with real src/worker.js in Worker thread 
   };
 
   const waiter = createEventWaiter();
+  const rawEvents = [];
   const client = new MicronautWorkerClient(workerFileUrl, {
     workerFactory: createThreadWorker,
+    onEvent: (ev) => rawEvents.push(ev),
     onDebugEvent: (ev) => waiter.push(ev),
   });
 
@@ -543,6 +551,11 @@ test('MicronautWorkerClient end-to-end with real src/worker.js in Worker thread 
     assert.equal(httpRes.status, 200);
     assert.equal(client.debugHeld, false);
     assert.deepEqual(JSON.parse(httpRes.bodyText).primes, [2, 3, 5, 7, 11]);
+    assert.equal(
+      rawEvents.filter((e) => e?.type === 'debug-event').length,
+      0,
+      'onEvent must not receive duplicate debug-event when onDebugEvent is set'
+    );
 
     // 3. updateClassMocks & updateMethodOverrides & getFile & listEntries & stop
     const mockRes = await client.updateClassMocks([]);
