@@ -13,6 +13,8 @@ import {
 } from './runtime-types.js';
 import { runBytecodeMethod } from './interpreter.js';
 
+export const NOT_INTERCEPTED = Symbol('NOT_INTERCEPTED');
+
 export class Jvm {
   constructor(options = {}) {
     this.jar = options.jar || null;
@@ -23,6 +25,9 @@ export class Jvm {
     this.onTrace = options.onTrace || (() => {});
     this.onProgress = options.onProgress || (() => {});
     this.isCancelled = options.isCancelled || (() => false);
+
+    this.debugger = null;
+    this._classMockInterceptor = null;
 
     this.classes = new Map();        // internalName -> ClassMeta
     this.stringInterns = new Map();  // jsString -> JavaObject(java/lang/String)
@@ -215,6 +220,7 @@ export class Jvm {
           recordComponents: cf.recordComponents,
         };
         this.classes.set(internalName, meta);
+        if (this.debugger !== null) this.debugger.onClassLoaded(meta);
         return meta;
       }
     }
@@ -400,6 +406,10 @@ export class Jvm {
         if (obj.className === targetClassName) return true;
         if (obj.nativeData.extraInterfaces?.includes(targetClassName)) return true;
       }
+      if (obj.nativeData && obj.nativeData.kind === 'class-mock') {
+        if (obj.nativeData.targetClass === targetClassName) return true;
+        if (this.isAssignableFrom(obj.nativeData.targetClass, targetClassName)) return true;
+      }
       return this.isAssignableFrom(obj.className, targetClassName);
     }
     return false;
@@ -483,6 +493,12 @@ export class Jvm {
       }
       const retType = parseMethodDescriptor(descriptor).ret;
       return this.coerceJsToJvm(override.value, retType);
+    }
+
+    // Check DI Class Mock interceptor (zero overhead when null)
+    if (!isStatic && receiver && this._classMockInterceptor !== null) {
+      const intercepted = await this._classMockInterceptor(className, name, descriptor, receiver, args);
+      if (intercepted !== NOT_INTERCEPTED) return intercepted;
     }
 
     // Special dispatch for synthesized JavaLambda objects

@@ -2,6 +2,9 @@
 
 export const CONFIG_SCHEMA = 'micronaut-browser-lab-config-v1';
 
+export const EXECUTION_ENGINES = ['auto', 'local-java', 'browser-js'];
+export const CLASS_MOCK_MODES = ['stub', 'spy', 'source'];
+
 export function defaultConfig() {
   return {
     service: {
@@ -21,12 +24,14 @@ export function defaultConfig() {
       blocked: [],
     },
     execution: {
+      engine: 'auto',
       tolerantMode: 'off',
       maxInstructions: 25_000_000,
       maxHeapObjects: 500_000,
     },
     debugging: {
       methodOverrides: [],
+      classMocks: [],
     },
   };
 }
@@ -48,6 +53,59 @@ export function exportConfigBundle(cfg) {
     exportedAt: new Date().toISOString(),
     config: structuredClone(cfg),
   };
+}
+
+function validateClassMockEntry(item, index) {
+  if (!item || typeof item !== 'object') {
+    return { ok: false, error: `Invalid classMocks[${index}]: must be an object.` };
+  }
+  const className = typeof item.className === 'string' ? item.className.trim() : '';
+  if (!className) {
+    return { ok: false, error: `Invalid classMocks[${index}]: missing className.` };
+  }
+  const mode = item.mode === undefined ? 'stub' : item.mode;
+  if (!CLASS_MOCK_MODES.includes(mode)) {
+    return { ok: false, error: `Invalid classMocks[${index}].mode '${mode}' (expected one of ${CLASS_MOCK_MODES.join(', ')}).` };
+  }
+  const rawMethods = item.methods === undefined ? [] : item.methods;
+  if (!Array.isArray(rawMethods)) {
+    return { ok: false, error: `Invalid classMocks[${index}].methods: must be an array.` };
+  }
+  const methods = [];
+  for (let mi = 0; mi < rawMethods.length; mi++) {
+    const m = rawMethods[mi];
+    if (!m || typeof m !== 'object') {
+      return { ok: false, error: `Invalid classMocks[${index}].methods[${mi}]: must be an object.` };
+    }
+    const mName = typeof m.name === 'string' ? m.name.trim() : '';
+    if (!mName) {
+      return { ok: false, error: `Invalid classMocks[${index}].methods[${mi}]: missing method name.` };
+    }
+    const entry = { name: mName };
+    if (m.descriptor !== undefined && m.descriptor !== null && String(m.descriptor).trim() !== '') {
+      entry.descriptor = String(m.descriptor).trim();
+    }
+    if (m.returnJson !== undefined) entry.returnJson = m.returnJson;
+    if (m.throwClass !== undefined && m.throwClass !== null && String(m.throwClass).trim() !== '') {
+      entry.throwClass = String(m.throwClass).trim();
+    }
+    if (m.throwMessage !== undefined && m.throwMessage !== null) {
+      entry.throwMessage = String(m.throwMessage);
+    }
+    methods.push(entry);
+  }
+  const normalized = {
+    id: item.id !== undefined && String(item.id).trim() ? String(item.id).trim() : `cm-${index + 1}`,
+    enabled: item.enabled !== false,
+    className,
+    mode,
+    methods,
+    hits: Number.isFinite(Number(item.hits)) && Number(item.hits) >= 0 ? Math.trunc(Number(item.hits)) : 0,
+  };
+  if (typeof item.javaSource === 'string') {
+    normalized.javaSource = item.javaSource;
+  }
+  return { ok: true, value: normalized };
 }
 
 export function validateConfigBundle(raw) {
@@ -82,6 +140,12 @@ export function validateConfigBundle(raw) {
     if (Array.isArray(c.network.blocked)) merged.network.blocked = c.network.blocked;
   }
   if (c.execution && typeof c.execution === 'object') {
+    if (c.execution.engine !== undefined) {
+      if (!EXECUTION_ENGINES.includes(c.execution.engine)) {
+        return { ok: false, error: `Invalid execution engine '${c.execution.engine}' (expected one of ${EXECUTION_ENGINES.join(', ')}).` };
+      }
+      merged.execution.engine = c.execution.engine;
+    }
     if (['off', 'void', 'primitives', 'all'].includes(c.execution.tolerantMode)) merged.execution.tolerantMode = c.execution.tolerantMode;
     if (Number.isFinite(Number(c.execution.maxInstructions)) && Number(c.execution.maxInstructions) >= 10000) {
       merged.execution.maxInstructions = Math.trunc(Number(c.execution.maxInstructions));
@@ -92,6 +156,18 @@ export function validateConfigBundle(raw) {
   }
   if (c.debugging && typeof c.debugging === 'object') {
     if (Array.isArray(c.debugging.methodOverrides)) merged.debugging.methodOverrides = c.debugging.methodOverrides;
+    if (c.debugging.classMocks !== undefined) {
+      if (!Array.isArray(c.debugging.classMocks)) {
+        return { ok: false, error: 'debugging.classMocks must be an array.' };
+      }
+      const validatedMocks = [];
+      for (let i = 0; i < c.debugging.classMocks.length; i++) {
+        const res = validateClassMockEntry(c.debugging.classMocks[i], i);
+        if (!res.ok) return res;
+        validatedMocks.push(res.value);
+      }
+      merged.debugging.classMocks = validatedMocks;
+    }
   }
   return { ok: true, config: merged };
 }

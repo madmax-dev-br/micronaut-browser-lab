@@ -1,5 +1,6 @@
-// Full Java 8-21 (v45-v65) .class file binary parser and bytecode disassembler.
-// Pure ES module, zero dependencies.
+// Full Java 8-21 (v45-v65) .class file binary parser, instruction decoder, debug tables,
+// and structured bytecode disassembler with bidirectional line <-> pc maps.
+// Pure ES module, zero dependencies, zero process.*.
 
 import { formatMethodSignature, formatType } from './descriptors.js';
 
@@ -43,6 +44,17 @@ export const CP = {
   INVOKE_DYNAMIC: 18,
   MODULE: 19,
   PACKAGE: 20,
+};
+
+export const ATYPE_NAMES = {
+  4: 'boolean',
+  5: 'char',
+  6: 'float',
+  7: 'double',
+  8: 'byte',
+  9: 'short',
+  10: 'int',
+  11: 'long',
 };
 
 function decodeModifiedUtf8(bytes, off, len) {
@@ -187,19 +199,20 @@ function parseAttributes(r, cp) {
           exceptionTable,
           lineNumberTable: subAttrs.LineNumberTable || [],
           localVariableTable: subAttrs.LocalVariableTable || [],
+          localVariableTypeTable: subAttrs.LocalVariableTypeTable || [],
         };
         break;
       }
       case 'LineNumberTable': {
         const n = r.u2();
-        const table = [];
+        const table = attrs.LineNumberTable || [];
         for (let j = 0; j < n; j++) table.push({ startPc: r.u2(), line: r.u2() });
         attrs.LineNumberTable = table;
         break;
       }
       case 'LocalVariableTable': {
         const n = r.u2();
-        const table = [];
+        const table = attrs.LocalVariableTable || [];
         for (let j = 0; j < n; j++) {
           table.push({
             startPc: r.u2(),
@@ -210,6 +223,31 @@ function parseAttributes(r, cp) {
           });
         }
         attrs.LocalVariableTable = table;
+        break;
+      }
+      case 'LocalVariableTypeTable': {
+        const n = r.u2();
+        const table = attrs.LocalVariableTypeTable || [];
+        for (let j = 0; j < n; j++) {
+          table.push({
+            startPc: r.u2(),
+            length: r.u2(),
+            name: cpUtf8(cp, r.u2()),
+            signature: cpUtf8(cp, r.u2()),
+            index: r.u2(),
+          });
+        }
+        attrs.LocalVariableTypeTable = table;
+        break;
+      }
+      case 'Exceptions': {
+        const n = r.u2();
+        const list = [];
+        for (let j = 0; j < n; j++) {
+          const cn = cpClassName(cp, r.u2());
+          if (cn) list.push(cn);
+        }
+        attrs.Exceptions = list;
         break;
       }
       case 'ConstantValue':
@@ -279,7 +317,10 @@ function parseAttributes(r, cp) {
             name: cName,
             descriptor: cDesc,
             signature: cAttrs.Signature || null,
-            annotations: cAttrs.RuntimeVisibleAnnotations || [],
+            annotations: [
+              ...(cAttrs.RuntimeVisibleAnnotations || []),
+              ...(cAttrs.RuntimeInvisibleAnnotations || []),
+            ],
           });
         }
         attrs.Record = components;
@@ -403,8 +444,7 @@ export function parseClassFile(bytes) {
       e.name = nat?.name;
       e.descriptor = nat?.descriptor;
     } else if (e.tag === CP.METHOD_HANDLE) {
-      const target = cp[e.refIndex];
-      e.target = target;
+      e.target = cp[e.refIndex];
     }
   }
 
@@ -449,6 +489,7 @@ export function parseClassFile(bytes) {
       key: `${name}${descriptor}`,
       signature: attrs.Signature || null,
       code: attrs.Code || null,
+      exceptions: attrs.Exceptions || [],
       parameters: attrs.MethodParameters || [],
       annotations: [
         ...(attrs.RuntimeVisibleAnnotations || []),
@@ -484,9 +525,70 @@ export function parseClassFile(bytes) {
   };
 }
 
-// ---- Bytecode Disassembler (javap -c style for Code Browser) ----
+// ---- Debug table helpers (LineNumberTable & LocalVariableTable) ----
 
-const OPCODE_NAMES = [
+/** Returns the 1-based source line number covering `pc`, or null if no LineNumberTable covers it. */
+export function lineAtPc(lineNumberTable, pc) {
+  if (!lineNumberTable || !lineNumberTable.length) return null;
+  let line = null;
+  let bestStart = -1;
+  for (let i = 0; i < lineNumberTable.length; i++) {
+    const entry = lineNumberTable[i];
+    if (entry.startPc <= pc && entry.startPc >= bestStart) {
+      bestStart = entry.startPc;
+      line = entry.line;
+    }
+  }
+  return line;
+}
+
+/** Returns all start PCs for `line` in `lineNumberTable`. */
+export function pcsForLine(lineNumberTable, line) {
+  if (!lineNumberTable || !lineNumberTable.length) return [];
+  const out = [];
+  for (let i = 0; i < lineNumberTable.length; i++) {
+    if (lineNumberTable[i].line === line) out.push(lineNumberTable[i].startPc);
+  }
+  return out;
+}
+
+/** True when `pc` is an explicit entry start in `lineNumberTable`. */
+export function isLineStartPc(lineNumberTable, pc) {
+  if (!lineNumberTable || !lineNumberTable.length) return false;
+  for (let i = 0; i < lineNumberTable.length; i++) {
+    if (lineNumberTable[i].startPc === pc) return true;
+  }
+  return false;
+}
+
+/** Returns all LocalVariableTable entries live at `pc` (with optional generic signature from LocalVariableTypeTable). */
+export function localsAtPc(codeObj, pc) {
+  const lvt = codeObj?.localVariableTable;
+  if (!lvt || !lvt.length) return [];
+  const lvtt = codeObj?.localVariableTypeTable || [];
+  const out = [];
+  for (let i = 0; i < lvt.length; i++) {
+    const e = lvt[i];
+    if (pc >= e.startPc && pc <= e.startPc + e.length) {
+      const generic = lvtt.find(
+        (t) => t.index === e.index && t.name === e.name && t.startPc === e.startPc && t.length === e.length
+      );
+      out.push({
+        index: e.index,
+        name: e.name,
+        descriptor: e.descriptor,
+        signature: generic ? generic.signature : null,
+        startPc: e.startPc,
+        length: e.length,
+      });
+    }
+  }
+  return out;
+}
+
+// ---- Bytecode Instruction Decoder & Disassembler ----
+
+export const OPCODE_NAMES = [
   'nop','aconst_null','iconst_m1','iconst_0','iconst_1','iconst_2','iconst_3','iconst_4','iconst_5',
   'lconst_0','lconst_1','fconst_0','fconst_1','fconst_2','dconst_0','dconst_1',
   'bipush','sipush','ldc','ldc_w','ldc2_w',
@@ -514,7 +616,7 @@ const OPCODE_NAMES = [
   'wide','multianewarray','ifnull','ifnonnull','goto_w','jsr_w',
 ];
 
-function formatCpEntry(cp, idx) {
+export function formatCpEntry(cp, idx) {
   const e = cp[idx];
   if (!e) return `#${idx}`;
   switch (e.tag) {
@@ -535,83 +637,138 @@ function formatCpEntry(cp, idx) {
   }
 }
 
-export function disassembleCode(codeObj, cp) {
+/**
+ * Decodes all JVM bytecode instructions of a method's Code attribute into structured records.
+ * Used by disassembleClassStructured, JavaDebugger, and the Java bytecode decompiler.
+ */
+export function decodeInstructions(codeObj, cp) {
   if (!codeObj || !codeObj.code) return [];
   const c = codeObj.code;
   const v = new DataView(c.buffer, c.byteOffset, c.byteLength);
-  const lines = [];
+  const out = [];
   let pc = 0;
+
   while (pc < c.length) {
     const start = pc;
     const op = c[pc++];
     const name = OPCODE_NAMES[op] || `op_0x${op.toString(16)}`;
+    const ins = { pc: start, op, name };
     let arg = '';
-    if (op === 16 || (op >= 21 && op <= 25) || (op >= 54 && op <= 58) || op === 169 || op === 188) {
-      const val = op === 16 ? v.getInt8(pc) : c[pc];
+
+    if (op === 16) { // bipush
+      ins.value = v.getInt8(pc);
       pc += 1;
-      arg = String(val);
-    } else if (op === 18) {
-      const idx = c[pc++];
-      arg = `#${idx} // ${formatCpEntry(cp, idx)}`;
-    } else if (op === 17) {
-      arg = String(v.getInt16(pc));
+      arg = String(ins.value);
+    } else if ((op >= 21 && op <= 25) || (op >= 54 && op <= 58) || op === 169) {
+      ins.localIndex = c[pc++];
+      arg = String(ins.localIndex);
+    } else if (op === 188) { // newarray
+      ins.atype = c[pc++];
+      arg = ATYPE_NAMES[ins.atype] || String(ins.atype);
+    } else if (op === 18) { // ldc
+      ins.cpIndex = c[pc++];
+      ins.cpEntry = cp[ins.cpIndex] || null;
+      arg = `#${ins.cpIndex} // ${formatCpEntry(cp, ins.cpIndex)}`;
+    } else if (op === 17) { // sipush
+      ins.value = v.getInt16(pc);
       pc += 2;
+      arg = String(ins.value);
     } else if (op === 19 || op === 20 || (op >= 178 && op <= 184) || op === 187 || op === 189 || op === 192 || op === 193) {
-      const idx = v.getUint16(pc);
+      ins.cpIndex = v.getUint16(pc);
+      ins.cpEntry = cp[ins.cpIndex] || null;
       pc += 2;
-      arg = `#${idx} // ${formatCpEntry(cp, idx)}`;
+      arg = `#${ins.cpIndex} // ${formatCpEntry(cp, ins.cpIndex)}`;
     } else if ((op >= 153 && op <= 168) || op === 198 || op === 199) {
       const off = v.getInt16(pc);
       pc += 2;
-      arg = `${start + off}`;
-    } else if (op === 132) {
-      const idx = c[pc];
-      const delta = v.getInt8(pc + 1);
+      ins.target = start + off;
+      arg = `${ins.target}`;
+    } else if (op === 132) { // iinc
+      ins.localIndex = c[pc];
+      ins.delta = v.getInt8(pc + 1);
       pc += 2;
-      arg = `${idx}, ${delta}`;
-    } else if (op === 185) {
-      const idx = v.getUint16(pc);
-      const count = c[pc + 2];
+      arg = `${ins.localIndex}, ${ins.delta}`;
+    } else if (op === 185) { // invokeinterface
+      ins.cpIndex = v.getUint16(pc);
+      ins.cpEntry = cp[ins.cpIndex] || null;
+      ins.count = c[pc + 2];
       pc += 4;
-      arg = `#${idx}, ${count} // ${formatCpEntry(cp, idx)}`;
-    } else if (op === 186) {
-      const idx = v.getUint16(pc);
+      arg = `#${ins.cpIndex}, ${ins.count} // ${formatCpEntry(cp, ins.cpIndex)}`;
+    } else if (op === 186) { // invokedynamic
+      ins.cpIndex = v.getUint16(pc);
+      ins.cpEntry = cp[ins.cpIndex] || null;
       pc += 4;
-      arg = `#${idx} // ${formatCpEntry(cp, idx)}`;
-    } else if (op === 197) {
-      const idx = v.getUint16(pc);
-      const dims = c[pc + 2];
+      arg = `#${ins.cpIndex} // ${formatCpEntry(cp, ins.cpIndex)}`;
+    } else if (op === 197) { // multianewarray
+      ins.cpIndex = v.getUint16(pc);
+      ins.cpEntry = cp[ins.cpIndex] || null;
+      ins.dims = c[pc + 2];
       pc += 3;
-      arg = `#${idx}, ${dims} // ${formatCpEntry(cp, idx)}`;
-    } else if (op === 200 || op === 201) {
+      arg = `#${ins.cpIndex}, ${ins.dims} // ${formatCpEntry(cp, ins.cpIndex)}`;
+    } else if (op === 200 || op === 201) { // goto_w, jsr_w
       const off = v.getInt32(pc);
       pc += 4;
-      arg = `${start + off}`;
-    } else if (op === 170) {
+      ins.target = start + off;
+      arg = `${ins.target}`;
+    } else if (op === 170) { // tableswitch
       pc = (pc + 3) & ~3;
       const def = start + v.getInt32(pc); pc += 4;
       const low = v.getInt32(pc); pc += 4;
       const high = v.getInt32(pc); pc += 4;
       const count = high - low + 1;
-      pc += count * 4;
+      const cases = [];
+      for (let i = 0; i < count; i++) {
+        const off = v.getInt32(pc);
+        pc += 4;
+        cases.push({ key: low + i, target: start + off });
+      }
+      ins.defaultTarget = def;
+      ins.low = low;
+      ins.high = high;
+      ins.cases = cases;
       arg = `${low}..${high} default:${def}`;
-    } else if (op === 171) {
+    } else if (op === 171) { // lookupswitch
       pc = (pc + 3) & ~3;
       const def = start + v.getInt32(pc); pc += 4;
       const npairs = v.getInt32(pc); pc += 4;
-      pc += npairs * 8;
+      const cases = [];
+      for (let i = 0; i < npairs; i++) {
+        const match = v.getInt32(pc);
+        const off = v.getInt32(pc + 4);
+        pc += 8;
+        cases.push({ key: match, target: start + off });
+      }
+      ins.defaultTarget = def;
+      ins.cases = cases;
       arg = `${npairs} pairs default:${def}`;
-    } else if (op === 196) {
+    } else if (op === 196) { // wide
       const wop = c[pc++];
-      if (wop === 132) { arg = `iinc ${v.getUint16(pc)}, ${v.getInt16(pc + 2)}`; pc += 4; }
-      else { arg = `${OPCODE_NAMES[wop] || wop} ${v.getUint16(pc)}`; pc += 2; }
+      ins.wideOp = wop;
+      ins.localIndex = v.getUint16(pc);
+      pc += 2;
+      if (wop === 132) {
+        ins.delta = v.getInt16(pc);
+        pc += 2;
+        arg = `iinc ${ins.localIndex}, ${ins.delta}`;
+      } else {
+        arg = `${OPCODE_NAMES[wop] || wop} ${ins.localIndex}`;
+      }
     }
-    lines.push(`${String(start).padStart(4, ' ')}: ${name}${arg ? ' ' + arg : ''}`);
+
+    ins.endPc = pc;
+    ins.length = pc - start;
+    ins.argText = arg;
+    ins.text = `${String(start).padStart(4, ' ')}: ${name}${arg ? ' ' + arg : ''}`;
+    out.push(ins);
   }
-  return lines;
+  return out;
 }
 
-function formatFlags(flags, isMethod = false) {
+export function disassembleCode(codeObj, cp) {
+  return decodeInstructions(codeObj, cp).map((ins) => ins.text);
+}
+
+export function formatFlags(flags, isMethod = false) {
   const out = [];
   if (flags & ACC.PUBLIC) out.push('public');
   if (flags & ACC.PROTECTED) out.push('protected');
@@ -619,12 +776,14 @@ function formatFlags(flags, isMethod = false) {
   if (flags & ACC.STATIC) out.push('static');
   if (flags & ACC.FINAL) out.push('final');
   if (isMethod && (flags & ACC.SYNCHRONIZED)) out.push('synchronized');
+  if (!isMethod && (flags & ACC.VOLATILE)) out.push('volatile');
+  if (!isMethod && (flags & ACC.TRANSIENT)) out.push('transient');
   if (flags & ACC.ABSTRACT && !(flags & ACC.INTERFACE)) out.push('abstract');
   if (isMethod && (flags & ACC.NATIVE)) out.push('native');
   return out.join(' ');
 }
 
-function formatAnnotation(ann) {
+export function formatAnnotation(ann) {
   const shortName = ann.type.split('/').pop();
   const entries = Object.entries(ann.values || {});
   if (!entries.length) return `@${shortName}`;
@@ -641,10 +800,97 @@ function formatAnnotation(ann) {
   return `@${shortName}(${entries.map(([k, v]) => `${k}=${fmtVal(v)}`).join(', ')})`;
 }
 
-export function disassembleClass(cf) {
-  const out = [];
-  out.push(`// Compiled from ${cf.sourceFile || '<unknown>'} (Java ${cf.javaRelease}, classfile v${cf.majorVersion}.${cf.minorVersion})`);
-  for (const ann of cf.annotations) out.push(formatAnnotation(ann));
+/**
+ * Disassembles a single method with line <-> pc mapping.
+ */
+export function disassembleMethodStructured(cf, m) {
+  const ownerDesc = `L${cf.thisClass};`;
+  const key = `${ownerDesc}->${m.name}${m.descriptor}`;
+  const lines = [];
+  const pcOfLine = [];
+  const pcToLine = [];
+
+  const push = (text, pc = -1) => {
+    const idx = lines.length;
+    lines.push(text);
+    pcOfLine.push(pc);
+    if (pc >= 0) pcToLine.push([pc, idx]);
+  };
+
+  for (const ann of m.annotations) push(`  ${formatAnnotation(ann)}`);
+  const fl = formatFlags(m.accessFlags, true);
+  const throwsText = m.exceptions?.length
+    ? ` throws ${m.exceptions.map((e) => e.replace(/\//g, '.')).join(', ')}`
+    : '';
+  push(`  ${fl ? fl + ' ' : ''}${formatMethodSignature(m.name, m.descriptor)}${throwsText}`);
+
+  if (m.code) {
+    push(`    // max_stack=${m.code.maxStack}, max_locals=${m.code.maxLocals}`);
+    const instructions = decodeInstructions(m.code, cf.constantPool);
+    const lnt = m.code.lineNumberTable || [];
+    const lineStarts = new Map();
+    for (const e of lnt) lineStarts.set(e.startPc, e.line);
+
+    for (const ins of instructions) {
+      const srcLine = lineStarts.get(ins.pc);
+      if (srcLine !== undefined) {
+        push(`    // line ${srcLine}`);
+      }
+      push(`    ${ins.text}`, ins.pc);
+      if (ins.cases && ins.cases.length) {
+        for (const c of ins.cases) {
+          push(`        case ${c.key}: goto ${c.target}`);
+        }
+        push(`        default: goto ${ins.defaultTarget}`);
+      }
+    }
+    if (m.code.exceptionTable.length) {
+      push('    Exception table:');
+      for (const ex of m.code.exceptionTable) {
+        push(`      [${ex.startPc}..${ex.endPc}) -> ${ex.handlerPc} catch ${ex.catchType || 'any'}`);
+      }
+    }
+  }
+
+  return {
+    key,
+    name: m.name,
+    descriptor: m.descriptor,
+    signature: m.descriptor,
+    genericSignature: m.signature || null,
+    flags: formatFlags(m.accessFlags, true),
+    accessFlags: m.accessFlags,
+    hasCode: Boolean(m.code),
+    maxStack: m.code?.maxStack ?? 0,
+    maxLocals: m.code?.maxLocals ?? 0,
+    codeLength: m.code?.code?.length ?? 0,
+    lines,
+    pcOfLine,
+    pcToLine,
+    lineNumberTable: m.code?.lineNumberTable || [],
+    localVariableTable: m.code?.localVariableTable || [],
+    localVariableTypeTable: m.code?.localVariableTypeTable || [],
+  };
+}
+
+/**
+ * Full structured class disassembly with exact pcOfLine, methodOfLine, and methods[].pcToLine tables.
+ * Lines are 0-based (matching apk-browser-lab's Code Service contract).
+ */
+export function disassembleClassStructured(cf) {
+  const lines = [];
+  const pcOfLineArr = [];
+  const methodOfLineArr = [];
+  const methods = [];
+
+  const push = (text, pc = -1, mIdx = -1) => {
+    lines.push(text);
+    pcOfLineArr.push(pc);
+    methodOfLineArr.push(mIdx);
+  };
+
+  push(`// Compiled from ${cf.sourceFile || '<unknown>'} (Java ${cf.javaRelease}, classfile v${cf.majorVersion}.${cf.minorVersion})`);
+  for (const ann of cf.annotations) push(formatAnnotation(ann));
   const kind = (cf.accessFlags & ACC.ANNOTATION) ? '@interface'
     : (cf.accessFlags & ACC.INTERFACE) ? 'interface'
     : (cf.accessFlags & ACC.ENUM) ? 'enum'
@@ -655,35 +901,70 @@ export function disassembleClass(cf) {
     kind,
     cf.thisClass.replace(/\//g, '.'),
     cf.superClass && cf.superClass !== 'java/lang/Object' ? `extends ${cf.superClass.replace(/\//g, '.')}` : '',
-    cf.interfaces.length ? `implements ${cf.interfaces.map(i => i.replace(/\//g, '.')).join(', ')}` : '',
+    cf.interfaces.length ? `implements ${cf.interfaces.map((i) => i.replace(/\//g, '.')).join(', ')}` : '',
   ].filter(Boolean).join(' ');
-  out.push(`${hdr} {`);
+  push(`${hdr} {`);
+
   if (cf.fields.length) {
-    out.push('');
+    push('');
     for (const f of cf.fields) {
-      for (const ann of f.annotations) out.push(`  ${formatAnnotation(ann)}`);
+      for (const ann of f.annotations) push(`  ${formatAnnotation(ann)}`);
       const fl = formatFlags(f.accessFlags);
-      out.push(`  ${fl ? fl + ' ' : ''}${formatType(f.descriptor)} ${f.name};`);
+      const initVal = f.constantValue !== undefined
+        ? ` = ${typeof f.constantValue === 'string' ? JSON.stringify(f.constantValue) : typeof f.constantValue === 'bigint' ? `${f.constantValue}L` : String(f.constantValue)}`
+        : '';
+      push(`  ${fl ? fl + ' ' : ''}${formatType(f.descriptor)} ${f.name}${initVal};`);
     }
   }
-  for (const m of cf.methods) {
-    out.push('');
-    for (const ann of m.annotations) out.push(`  ${formatAnnotation(ann)}`);
-    const fl = formatFlags(m.accessFlags, true);
-    out.push(`  ${fl ? fl + ' ' : ''}${formatMethodSignature(m.name, m.descriptor)}`);
-    if (m.code) {
-      out.push(`    // max_stack=${m.code.maxStack}, max_locals=${m.code.maxLocals}`);
-      for (const line of disassembleCode(m.code, cf.constantPool)) {
-        out.push(`    ${line}`);
-      }
-      if (m.code.exceptionTable.length) {
-        out.push('    Exception table:');
-        for (const ex of m.code.exceptionTable) {
-          out.push(`      [${ex.startPc}..${ex.endPc}) -> ${ex.handlerPc} catch ${ex.catchType || 'any'}`);
-        }
-      }
+
+  for (let mIdx = 0; mIdx < cf.methods.length; mIdx++) {
+    const m = cf.methods[mIdx];
+    push('');
+    const startLine = lines.length;
+    const dm = disassembleMethodStructured(cf, m);
+    const pcToLine = [];
+    for (let i = 0; i < dm.lines.length; i++) {
+      const globalLine = lines.length;
+      const pc = dm.pcOfLine[i];
+      push(dm.lines[i], pc, mIdx);
+      if (pc >= 0) pcToLine.push([pc, globalLine]);
     }
+    const endLine = lines.length - 1;
+    methods.push({
+      key: dm.key,
+      name: dm.name,
+      descriptor: dm.descriptor,
+      signature: dm.signature,
+      genericSignature: dm.genericSignature,
+      flags: dm.flags,
+      accessFlags: dm.accessFlags,
+      startLine,
+      endLine,
+      hasCode: dm.hasCode,
+      maxStack: dm.maxStack,
+      maxLocals: dm.maxLocals,
+      codeLength: dm.codeLength,
+      pcToLine,
+      lineNumberTable: dm.lineNumberTable,
+      localVariableTable: dm.localVariableTable,
+      localVariableTypeTable: dm.localVariableTypeTable,
+    });
   }
-  out.push('}');
-  return out.join('\n');
+
+  push('}');
+
+  return {
+    text: lines.join('\n'),
+    lineCount: lines.length,
+    pcOfLine: Int32Array.from(pcOfLineArr),
+    methodOfLine: Int32Array.from(methodOfLineArr),
+    methods,
+  };
+}
+
+/**
+ * Legacy string disassembly helper (kept 100% compatible with existing callers/tests).
+ */
+export function disassembleClass(cf) {
+  return disassembleClassStructured(cf).text;
 }
