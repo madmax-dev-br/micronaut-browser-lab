@@ -154,7 +154,12 @@ public final class MicronautIntrospector {
                     Object declType = invokeNoArg(route, "getDeclaringType");
                     String controller = declType instanceof Class<?> c ? c.getName() : String.valueOf(declType);
                     Object targetMethod = invokeNoArg(route, "getTargetMethod");
-                    String methodName = targetMethod != null ? invokeString(targetMethod, "getMethodName", "") : "";
+                    String methodName = "";
+                    if (targetMethod != null) {
+                        methodName = invokeString(targetMethod, "getName", "");
+                        if (methodName.isEmpty()) methodName = invokeString(targetMethod, "getMethodName", "");
+                    }
+                    if (methodName.isEmpty()) methodName = invokeString(route, "getMethodName", "");
 
                     String produces = firstMediaType(invokeNoArg(route, "getProduces"), "application/json");
                     String consumes = firstMediaType(invokeNoArg(route, "getConsumes"), null);

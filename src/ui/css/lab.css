@@ -464,7 +464,7 @@ details[open]>summary .trace-chevron{transform:rotate(180deg)}
 .cm-methods-box{border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--surface-2);display:flex;flex-direction:column;gap:8px}
 .cm-methods-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .cm-methods-head span{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
-.cm-method-row{display:grid;grid-template-columns:1fr 1fr 110px;gap:6px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--surface);position:relative}
+.cm-method-row{display:grid;grid-template-columns:1fr 1fr 145px auto;gap:6px;align-items:center;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--surface);position:relative}
 .cm-method-row-val{grid-column:1 / -1;display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .cm-method-row-val.is-single{grid-template-columns:1fr}
 .cm-method-row input,.cm-method-row select{padding:5px 7px;border:1px solid var(--line);border-radius:5px;background:var(--surface-2);font:11.5px var(--mono)}

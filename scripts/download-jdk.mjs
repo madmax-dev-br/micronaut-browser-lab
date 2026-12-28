@@ -211,8 +211,10 @@ async function downloadAndHash(url, destPath, expectedSize, onProgress) {
       hash.update(buf);
       if (!out.write(buf)) {
         await new Promise((res, rej) => {
-          out.once('drain', res);
-          out.once('error', rej);
+          const onDrain = () => { out.off('error', onErr); res(); };
+          const onErr = (e) => { out.off('drain', onDrain); rej(e); };
+          out.once('drain', onDrain);
+          out.once('error', onErr);
         });
       }
       downloaded += buf.length;
@@ -226,8 +228,10 @@ async function downloadAndHash(url, destPath, expectedSize, onProgress) {
       }
     }
     await new Promise((res, rej) => {
-      out.end(() => res());
-      out.once('error', rej);
+      const onFinish = () => { out.off('error', onErr); res(); };
+      const onErr = (e) => { out.off('finish', onFinish); rej(e); };
+      out.once('error', onErr);
+      out.end(onFinish);
     });
   } catch (err) {
     try { out.destroy(); } catch { /* ignore */ }
