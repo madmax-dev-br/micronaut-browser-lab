@@ -292,13 +292,9 @@ public final class MicronautIntrospector {
         long max = rt.maxMemory();
         int loadedClasses = ManagementFactory.getClassLoadingMXBean().getLoadedClassCount();
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("heapObjects", Math.max(1L, used / 64L));
-        m.put("maxHeapObjects", Math.max(1L, max / 64L));
         m.put("usedHeapBytes", used);
-        m.put("estimatedHeapBytes", used);
         m.put("maxHeapBytes", max);
         m.put("loadedClasses", loadedClasses);
-        m.put("instructions", 0L);
         return m;
     }
 

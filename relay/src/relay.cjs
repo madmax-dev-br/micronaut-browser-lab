@@ -112,6 +112,9 @@ function statusPageHtml({ port }) {
   </section>
 </main>
 <script>
+function esc(v) {
+  return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 async function refresh() {
   try {
     const s = await (await fetch('/status.json', { cache: 'no-store' })).json();
@@ -129,10 +132,11 @@ async function refresh() {
       pill.className = 'pill ok';
       const firstGet = (activeSvc.routes || []).find(r => r.httpMethod === 'GET' && !r.uri.includes('{'));
       const samplePath = firstGet ? firstGet.uri : '/health';
+      const fullUrl = esc(activeSvc.serviceUrl + samplePath);
       document.getElementById('svc-info').innerHTML =
-        '<div class="url"><a href="' + activeSvc.serviceUrl + samplePath + '" target="_blank" style="color:inherit">' + activeSvc.serviceUrl + '</a></div>' +
-        '<p class="muted" style="margin:6px 0 0">App: <b>' + (activeSvc.appName || '-') + '</b> · ' + activeSvc.mode + ' · ' + (activeSvc.routes || []).length + ' routes</p>' +
-        '<pre>curl -i ' + activeSvc.serviceUrl + samplePath + '</pre>';
+        '<div class="url"><a href="' + fullUrl + '" target="_blank" style="color:inherit">' + esc(activeSvc.serviceUrl) + '</a></div>' +
+        '<p class="muted" style="margin:6px 0 0">App: <b>' + esc(activeSvc.appName || '-') + '</b> · ' + esc(activeSvc.mode) + ' · ' + (activeSvc.routes || []).length + ' routes</p>' +
+        '<pre>curl -i ' + fullUrl + '</pre>';
     } else if (b.connected) {
       pill.textContent = 'Lab connected (idle)';
       pill.className = 'pill';
@@ -145,9 +149,9 @@ async function refresh() {
 
     const javaEl = document.getElementById('java-info');
     if (lj.downloading) {
-      javaEl.innerHTML = '<div class="url" style="color:var(--amber)">Downloading… ' + Math.round((lj.progress || 0) * 100) + '%</div><p class="muted">' + (lj.detail || '') + '</p>';
+      javaEl.innerHTML = '<div class="url" style="color:var(--amber)">Downloading… ' + Math.round((lj.progress || 0) * 100) + '%</div><p class="muted">' + esc(lj.detail || '') + '</p>';
     } else if (lj.available) {
-      javaEl.innerHTML = '<div class="url">OpenJDK ' + (lj.version || '21') + '</div><p class="muted">Source: <b>' + lj.source + '</b> · Agent: ' + (lj.agentReady ? 'ready' : 'will build on start') + '</p>';
+      javaEl.innerHTML = '<div class="url">OpenJDK ' + esc(lj.version || '21') + '</div><p class="muted">Source: <b>' + esc(lj.source) + '</b> · Agent: ' + (lj.agentReady ? 'ready' : 'will build on start') + '</p>';
     } else {
       javaEl.innerHTML = '<p class="muted">Not installed. Click <b>Download local Java</b> in the lab UI or run <code>node scripts/download-jdk.mjs</code>.</p>';
     }
@@ -156,7 +160,7 @@ async function refresh() {
     const routeList = activeSvc ? activeSvc.routes : [];
     if (routeList && routeList.length) {
       routesEl.innerHTML = '<table><thead><tr><th>Method</th><th>URI</th></tr></thead><tbody>' +
-        routeList.map(r => '<tr><td>' + r.httpMethod + '</td><td>' + r.uri + '</td></tr>').join('') +
+        routeList.map(r => '<tr><td>' + esc(r.httpMethod) + '</td><td>' + esc(r.uri) + '</td></tr>').join('') +
         '</tbody></table>';
     } else {
       routesEl.innerHTML = '<p class="muted">No active routes.</p>';
@@ -170,7 +174,7 @@ async function refresh() {
     const recEl = document.getElementById('recent');
     if (all.length) {
       recEl.innerHTML = '<table><thead><tr><th>Time</th><th>Dir</th><th>Method</th><th>Target</th><th>Status</th><th>Time (ms)</th></tr></thead><tbody>' +
-        all.map(x => '<tr><td>' + new Date(x.at).toTimeString().slice(0, 8) + '</td><td>' + x.dir + '</td><td>' + x.method + '</td><td>' + (x.path || x.target || '') + '</td><td class="s' + Math.floor((x.status || 0) / 100) + '">' + (x.status || '-') + '</td><td>' + (x.durationMs ?? '-') + '</td></tr>').join('') +
+        all.map(x => '<tr><td>' + esc(new Date(x.at).toTimeString().slice(0, 8)) + '</td><td>' + esc(x.dir) + '</td><td>' + esc(x.method) + '</td><td>' + esc(x.path || x.target || '') + '</td><td class="s' + Math.floor((Number(x.status) || 0) / 100) + '">' + esc(x.status || '-') + '</td><td>' + esc(x.durationMs ?? '-') + '</td></tr>').join('') +
         '</tbody></table>';
     } else {
       recEl.innerHTML = '<p class="muted">No traffic yet.</p>';

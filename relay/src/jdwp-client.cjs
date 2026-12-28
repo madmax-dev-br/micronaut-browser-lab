@@ -807,7 +807,7 @@ class JdwpClient {
       inPlace: false,
       channel: false,
       breakpoints: this.cmdBreakpoints(),
-      stops: Object.fromEntries(this.stops),
+      stops: [...this.stops.values()],
     };
   }
 
@@ -1961,12 +1961,16 @@ class JdwpClient {
       for (const el of elems) renderedElems.push(await this._renderValue(el));
       const rt = await this._objectRefType(currentObjId);
       const sig = await this._getRefSignature(rt);
+      const typeName = sigToClassName(sig);
       return {
         handle: handleKey,
-        type: sigToClassName(sig),
+        $handle: handleKey,
+        type: typeName,
+        $type: typeName,
         kind: 'array',
         $kind: 'array',
         length: len,
+        size: len,
         elements: renderedElems,
       };
     }
@@ -1994,7 +1998,6 @@ class JdwpClient {
     }
 
     const fieldsOut = {};
-    const fieldsList = [];
     if (allFields.length > 0) {
       const w = new BufWriter().id(currentObjId, this.sizes.object).i32(allFields.length);
       for (const f of allFields) w.id(f.fieldID, this.sizes.field);
@@ -2005,16 +2008,17 @@ class JdwpClient {
         const tv = r.taggedValue(this.sizes);
         const val = await this._renderValue(tv);
         fieldsOut[allFields[i].name] = val;
-        fieldsList.push({ name: allFields[i].name, type: sigToClassName(allFields[i].signature), value: val });
       }
     }
 
+    const typeName = sigToClassName(sig);
     return {
       handle: handleKey,
-      type: sigToClassName(sig),
+      $handle: handleKey,
+      type: typeName,
+      $type: typeName,
       kind: 'object',
       fields: fieldsOut,
-      entries: fieldsList,
     };
   }
 
@@ -2238,7 +2242,7 @@ class JdwpClient {
       shouldStayPaused = true;
       const reason = ev.eventKind === EV.EXCEPTION ? 'exception' : 'breakpoint';
       stopReason = stopReason || reason;
-      stopReasons.push({ reason, breakpoint: bp.id });
+      stopReasons.push({ type: reason, reason, id: bp.id, breakpoint: bp.id });
       stopThreadID = ev.threadID;
       stopLocation = loc;
       if (condErrMsg) conditionError = condErrMsg;
@@ -2682,7 +2686,7 @@ class JdwpClient {
       const typeName = sigToClassName(sig);
       if (tv.tag === TAG.ARRAY) {
         const len = await this._arrayLength(tv.objectID).catch(() => 0);
-        return { $type: typeName, $handle: handle, $kind: 'array', $length: len };
+        return { $type: typeName, $handle: handle, $kind: 'array', length: len, size: len };
       }
       return { $type: typeName, $handle: handle };
     } catch {

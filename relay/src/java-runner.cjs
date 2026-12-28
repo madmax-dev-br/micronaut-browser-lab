@@ -677,7 +677,8 @@ function createJavaRunner({
         jarSummary: sess.jarSummary,
         bootMs,
         memory: sess.memory,
-        mockStats: sess.mockStats,
+        mockStats: Array.isArray(sess.mockStats) ? sess.mockStats : (sess.mockStats?.classMocks || []),
+        methodOverrides: sess.mockStats?.methodOverrides || [],
       };
       onEvent(readyPayload);
       return readyPayload;

@@ -256,6 +256,10 @@ test('Runs real Micronaut 4 shadow JAR locally via WS /local-java (HTTP tap prox
   assert.ok(ready.routes.length >= 10, `Expected >= 10 routes, got ${ready.routes.length}`);
   assert.ok(ready.beans.some((b) => b.className === 'lab.demo.tasks.service.TaskService'));
   assert.ok(ready.jarSummary.totalClasses > 100);
+  assert.ok(ready.memory && typeof ready.memory.usedHeapBytes === 'number' && typeof ready.memory.maxHeapBytes === 'number');
+  assert.equal('heapObjects' in ready.memory, false);
+  assert.equal('instructions' in ready.memory, false);
+  assert.ok(Array.isArray(ready.mockStats));
   assert.ok(logs.length > 0);
 
   // 1. Direct machine HTTP call via tap proxy (like curl http://127.0.0.1:<port>/health)
@@ -532,6 +536,7 @@ test('JDWP Debugger: conditional breakpoints, logpoints, locals, inspect, evalua
   const state0 = await dbg('state');
   assert.equal(state0.attached, true);
   assert.equal(state0.engine, 'local-java');
+  assert.ok(Array.isArray(state0.stops));
   const threads = await dbg('threads');
   assert.ok(threads.length >= 2);
 
@@ -579,6 +584,7 @@ test('JDWP Debugger: conditional breakpoints, logpoints, locals, inspect, evalua
   const req2Promise = fetch(`${ready.serviceUrl}/api/tasks/2`);
   const paused1 = (await paused1P).event;
   assert.equal(paused1.reason, 'breakpoint');
+  assert.ok(paused1.reasons.some((r) => String(r.id) === String(condBp.id)));
   assert.equal(paused1.location.className, 'lab.demo.tasks.controller.TaskController');
   assert.equal(paused1.location.methodName, 'getById');
   assert.equal(paused1.location.line, 50);
@@ -604,9 +610,12 @@ test('JDWP Debugger: conditional breakpoints, logpoints, locals, inspect, evalua
   assert.equal(idLocal.value, 2);
   assert.ok(thisLocal && thisLocal.value.$handle);
 
-  // Inspect `this` (TaskService instance fields)
+  // Inspect `this` (TaskService instance fields) — plain object must have fields + $type/$handle and NO duplicate entries
   const inspected = await dbg('inspect', { handle: thisLocal.value.$handle });
   assert.equal(inspected.type, 'lab.demo.tasks.service.TaskService');
+  assert.equal(inspected.$type, 'lab.demo.tasks.service.TaskService');
+  assert.equal(inspected.$handle, thisLocal.value.$handle);
+  assert.equal('entries' in inspected, false);
   assert.ok(inspected.fields.store && inspected.fields.store.$handle);
 
   // Evaluate read-only expressions + verify method calls are rejected with 'unsupported'
