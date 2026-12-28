@@ -1,13 +1,16 @@
 /* Micronaut Browser Lab design tokens — matching APK Browser Lab & iOS Browser Lab monochrome chrome.
-   Neutral black, gray and white; ink-as-accent; muted green for running/exposed/2xx; muted amber for warnings/experimental;
-   muted red for errors/4xx/5xx. Zero external fonts or CDNs. */
+   Neutral black, gray and white; ink-as-accent; muted green for running/exposed/2xx; muted amber for warnings/experimental/paused;
+   muted red for errors/4xx/5xx/breakpoints. Zero external fonts or CDNs. */
 :root{
   --bg:#F4F4F4;--surface:#FFFFFF;--surface-2:#F8F8F8;--ink:#141414;--soft:#3B3B3B;--muted:#5E5E5E;--line:#DEDEDE;--line-strong:#B0B0B0;
   --accent:#141414;--accent-ink:#141414;--accent-soft:#EAEAEA;--accent-hover:#3B3B3B;--on-accent:#FFFFFF;
   --amber:#9A6A1F;--amber-ink:#7A5214;--amber-soft:#F5EFE4;
   --run:#2F7D55;--ok:#2B6B4A;--ok-soft:#E7F0EA;
   --warn:#A33A32;--warn-soft:#F7EAE8;
-  --code-bg:#EEEEEE;--code-ink:#1F1F1F;
+  --bp:#C6362F;--bp-disabled:#9A9A9A;
+  --dbg-current-bg:#F5EBD4;--dbg-current-border:#C4912C;
+  --code-bg:#F6F6F6;--code-ink:#1F1F1F;--code-sel:#E7EEF8;--code-hit:#F6DF90;--code-hit-cur:#E6A92E;
+  --tok-keyword:#7A2E8A;--tok-type:#165B7A;--tok-method:#1F4D99;--tok-string:#226B3F;--tok-number:#9B4D18;--tok-comment:#6E7681;--tok-annotation:#8A5A12;--tok-constant:#8A2E4B;--tok-key:#165B7A;
   --grid:#E2E2E2;--scrim:rgba(0,0,0,.5);--scrollbar:#C2C2C2;
   --r-control:8px;--r-panel:14px;--r-pill:999px;
   --bar-h:56px;
@@ -21,7 +24,10 @@
   --amber:#C9A060;--amber-ink:#D9B87F;--amber-soft:#262017;
   --run:#6CBF94;--ok:#7FC9A0;--ok-soft:#14221A;
   --warn:#E8988F;--warn-soft:#2A1817;
-  --code-bg:#1A1A1A;--code-ink:#E2E2E2;
+  --bp:#E05850;--bp-disabled:#6A6A6A;
+  --dbg-current-bg:#332A16;--dbg-current-border:#D1A04B;
+  --code-bg:#141414;--code-ink:#E5E5E5;--code-sel:#222A36;--code-hit:#4D3E16;--code-hit-cur:#8A6818;
+  --tok-keyword:#C892E6;--tok-type:#7CC4E0;--tok-method:#8CB8F5;--tok-string:#8CD19D;--tok-number:#E2A670;--tok-comment:#7F8792;--tok-annotation:#E0BC75;--tok-constant:#E896B0;--tok-key:#7CC4E0;
   --grid:#1C1C1C;--scrim:rgba(0,0,0,.7);--scrollbar:#4D4D4D;
 }
 html{scrollbar-color:var(--scrollbar) transparent}
