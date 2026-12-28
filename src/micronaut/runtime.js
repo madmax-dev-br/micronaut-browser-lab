@@ -5,7 +5,8 @@
 import { ACC, parseClassFile } from '../jvm/classfile.js';
 import { isLibraryPackage } from '../zip/jar-reader.js';
 import { parseMethodDescriptor, parseMethodGenericSignature, parseGenericType, descriptorToInternalName } from '../jvm/descriptors.js';
-import { JavaThrown } from '../jvm/runtime-types.js';
+import { JavaThrown, defaultFieldValue } from '../jvm/runtime-types.js';
+import { NOT_INTERCEPTED } from '../jvm/vm.js';
 import { parseYamlFlat, parseProperties, PropertyResolver } from './yaml-parser.js';
 import { jvmToJsJson, jsJsonToJvm } from './json-codec.js';
 import { MicronautRouter, joinUriPaths, matchFilterPattern } from './router.js';
@@ -100,6 +101,303 @@ export class MicronautRuntime {
     this.errorHandlers = [];          // { controllerClass, bean, method, exceptionClass, global }
     this.mainClass = null;
     this.onReady = options.onReady || (() => {});
+    this.onMockHit = options.onMockHit || (() => {});
+    this.classMocks = [];
+    this._mockedInstances = new WeakMap();
+    if (Array.isArray(options.classMocks) && options.classMocks.length) {
+      this.setClassMocks(options.classMocks);
+    }
+  }
+
+  // ---- DI Class Mocking via Injection (stub / spy / source) ----
+
+  setClassMocks(list = []) {
+    const prevHitsById = new Map();
+    const prevMethodHits = new Map();
+    for (const old of this.classMocks) {
+      prevHitsById.set(old.id, old.hits || 0);
+      for (const m of old.methods || []) {
+        prevMethodHits.set(`${old.id}|${m.name}|${m.descriptor || ''}`, m.hits || 0);
+      }
+    }
+
+    const next = [];
+    const items = Array.isArray(list) ? list : [];
+    for (let i = 0; i < items.length; i++) {
+      const raw = items[i];
+      if (!raw || typeof raw !== 'object' || !raw.className) continue;
+      const className = String(raw.className).trim();
+      const internalName = className.replace(/\./g, '/');
+      const id = raw.id !== undefined && String(raw.id).trim() ? String(raw.id).trim() : `cm-${i + 1}`;
+      const mode = ['stub', 'spy', 'source'].includes(raw.mode) ? raw.mode : 'stub';
+      const enabled = raw.enabled !== false;
+      const methods = Array.isArray(raw.methods)
+        ? raw.methods
+          .filter((m) => m && typeof m === 'object' && m.name)
+          .map((m) => {
+            const name = String(m.name).trim();
+            const descriptor = m.descriptor ? String(m.descriptor).trim() : undefined;
+            return {
+              name,
+              ...(descriptor ? { descriptor } : {}),
+              ...(m.returnJson !== undefined ? { returnJson: m.returnJson } : {}),
+              ...(m.throwClass ? { throwClass: String(m.throwClass).trim() } : {}),
+              ...(m.throwMessage !== undefined ? { throwMessage: String(m.throwMessage) } : {}),
+              hits: prevMethodHits.get(`${id}|${name}|${descriptor || ''}`) || 0,
+            };
+          })
+        : [];
+      const isUnsupportedSource = mode === 'source';
+      const unsupportedReason = isUnsupportedSource
+        ? 'Custom Java source compilation (mode: "source") requires the Local Java (OpenJDK 21) engine.'
+        : null;
+      const entry = {
+        id,
+        enabled,
+        className,
+        internalName,
+        mode,
+        methods,
+        ...(typeof raw.javaSource === 'string' ? { javaSource: raw.javaSource } : {}),
+        hits: prevHitsById.has(id) ? prevHitsById.get(id) : (Number(raw.hits) || 0),
+        unsupported: isUnsupportedSource,
+        unsupportedReason,
+      };
+      next.push(entry);
+      if (enabled && isUnsupportedSource) {
+        this.vm.log('W', 'MicronautLab.Mock', `Class mock ${className} uses mode "source": ${unsupportedReason}`);
+        this.vm.trace(`CLASS-MOCK [source-unsupported] ${className}: ${unsupportedReason}`);
+      }
+    }
+
+    this.classMocks = next;
+    this._syncLiveMockedBeans();
+    return this.getClassMockStats();
+  }
+
+  getClassMockStats() {
+    return this.classMocks.map((m) => ({
+      id: m.id,
+      enabled: m.enabled,
+      className: m.className,
+      mode: m.mode,
+      methodCount: m.methods.length,
+      methods: m.methods.map((rule) => ({
+        name: rule.name,
+        ...(rule.descriptor ? { descriptor: rule.descriptor } : {}),
+        ...(rule.returnJson !== undefined ? { returnJson: rule.returnJson } : {}),
+        ...(rule.throwClass ? { throwClass: rule.throwClass } : {}),
+        ...(rule.throwMessage !== undefined ? { throwMessage: rule.throwMessage } : {}),
+        hits: rule.hits || 0,
+      })),
+      hits: m.hits || 0,
+      ...(m.unsupported ? { unsupported: true, unsupportedReason: m.unsupportedReason } : {}),
+    }));
+  }
+
+  _findClassMockFor(internalName, allowedModes = null) {
+    if (!this.classMocks.length) return null;
+    // 1. Exact class/interface match first
+    for (const m of this.classMocks) {
+      if (!m.enabled) continue;
+      if (allowedModes && !allowedModes.includes(m.mode)) continue;
+      if (m.internalName === internalName) return m;
+    }
+    // 2. Superclass or implemented interface match
+    for (const m of this.classMocks) {
+      if (!m.enabled) continue;
+      if (allowedModes && !allowedModes.includes(m.mode)) continue;
+      if (this.vm.isAssignableFrom(internalName, m.internalName)) return m;
+    }
+    return null;
+  }
+
+  _syncLiveMockedBeans() {
+    let anyActive = false;
+    for (const m of this.classMocks) {
+      if (m.enabled) { anyActive = true; break; }
+    }
+    for (const [beanClass, inst] of this.beans) {
+      if (!inst || typeof inst !== 'object') continue;
+      if (inst.nativeData?.kind === 'class-mock') {
+        anyActive = true;
+        const match = this._findClassMockFor(beanClass) || this._findClassMockFor(inst.nativeData.targetClass);
+        this._mockedInstances.set(inst, {
+          mode: 'stub',
+          mockId: match ? match.id : inst.nativeData.mockId,
+          targetClass: inst.nativeData.targetClass,
+          beanClass,
+        });
+        continue;
+      }
+      const match = this._findClassMockFor(beanClass);
+      if (match) {
+        this._mockedInstances.set(inst, {
+          mode: match.mode,
+          mockId: match.id,
+          targetClass: match.internalName,
+          beanClass,
+        });
+        anyActive = true;
+      } else {
+        this._mockedInstances.delete(inst);
+      }
+    }
+    this.vm._classMockInterceptor = anyActive ? this._interceptMethodCall.bind(this) : null;
+  }
+
+  _createStubProxy(targetClassName, mock) {
+    const proxy = this.vm.newObject(targetClassName, {
+      kind: 'class-mock',
+      mode: 'stub',
+      mockId: mock.id,
+      targetClass: mock.internalName,
+      beanClass: targetClassName,
+    });
+    this._mockedInstances.set(proxy, {
+      mode: 'stub',
+      mockId: mock.id,
+      targetClass: mock.internalName,
+      beanClass: targetClassName,
+    });
+    this.vm._classMockInterceptor = this._interceptMethodCall.bind(this);
+    this.vm.trace(`CLASS-MOCK [stub] injected mock proxy for ${targetClassName.replace(/\//g, '.')} (rule=${mock.className}, id=${mock.id})`);
+    this.vm.log('I', 'MicronautLab.Mock', `Injected DI stub mock for ${targetClassName.replace(/\//g, '.')}`);
+    return proxy;
+  }
+
+  async _neutralStubDefault(retDesc) {
+    if (retDesc === 'V') return undefined;
+    if (retDesc.length === 1) return defaultFieldValue(retDesc);
+    if (retDesc === 'Ljava/util/Optional;') {
+      return await this.vm.invoke('java/util/Optional', 'empty', '()Ljava/util/Optional;', null, [], true);
+    }
+    if (retDesc === 'Ljava/util/List;' || retDesc === 'Ljava/util/Collection;' || retDesc === 'Ljava/util/ArrayList;') {
+      return this.vm.newObject('java/util/ArrayList', { items: [] });
+    }
+    if (retDesc === 'Ljava/util/Set;' || retDesc === 'Ljava/util/LinkedHashSet;') {
+      return this.vm.newObject('java/util/LinkedHashSet', { items: [] });
+    }
+    if (retDesc === 'Ljava/util/Map;' || retDesc === 'Ljava/util/HashMap;' || retDesc === 'Ljava/util/LinkedHashMap;') {
+      return this.vm.newObject('java/util/LinkedHashMap', { entries: new Map() });
+    }
+    return null;
+  }
+
+  _parseReturnJson(raw, retDesc) {
+    if (raw === undefined) return null;
+    if (typeof raw !== 'string') return raw;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      if (retDesc === 'Ljava/lang/String;' || retDesc === 'Ljava/lang/CharSequence;' || retDesc === 'Ljava/lang/Object;') {
+        return raw;
+      }
+      throw new Error(`Invalid returnJson for ${retDesc}: ${raw}`);
+    }
+  }
+
+  async _interceptMethodCall(className, name, descriptor, receiver, args) {
+    let meta = this._mockedInstances.get(receiver);
+    if (!meta && receiver?.nativeData?.kind === 'class-mock') {
+      meta = {
+        mode: 'stub',
+        mockId: receiver.nativeData.mockId,
+        targetClass: receiver.nativeData.targetClass,
+        beanClass: receiver.nativeData.beanClass || receiver.className,
+      };
+    }
+    if (!meta) return NOT_INTERCEPTED;
+
+    const isStubProxy = receiver?.nativeData?.kind === 'class-mock';
+    // Look up live rule dynamically so hot setClassMocks updates apply immediately
+    const mock = this.classMocks.find((m) => m.enabled && m.id === meta.mockId)
+      || this._findClassMockFor(meta.beanClass)
+      || this._findClassMockFor(meta.targetClass);
+
+    const parsed = parseMethodDescriptor(descriptor);
+    const retDesc = parsed.ret;
+
+    if (!mock) {
+      if (isStubProxy) return await this._neutralStubDefault(retDesc);
+      return NOT_INTERCEPTED;
+    }
+
+    if (mock.mode === 'source') {
+      throw new Error(
+        `Custom Java source compilation for ${mock.className} (mode: "source") requires the Local Java (OpenJDK 21) engine; Browser JS VM cannot compile Java source.`
+      );
+    }
+
+    // Match method rule: exact name+descriptor > name-only > wildcard '*'
+    const isObjectPlumbing = name === 'getClass' || name === 'equals' || name === 'hashCode' || name === 'toString';
+    const rule = mock.methods.find((r) => r.name === name && r.descriptor && r.descriptor === descriptor)
+      || mock.methods.find((r) => r.name === name && !r.descriptor)
+      || (!isObjectPlumbing ? mock.methods.find((r) => r.name === '*') : null);
+
+    if (!rule) {
+      if (isObjectPlumbing && isStubProxy) {
+        if (name === 'getClass') return this.vm.getClassObject(receiver.className);
+        if (name === 'equals') return receiver === args[0] ? 1 : 0;
+        if (name === 'hashCode') return receiver.id | 0;
+        if (name === 'toString') return this.vm.newString(`StubMock<${receiver.className.replace(/\//g, '.')}>@${(receiver.id >>> 0).toString(16)}`);
+      }
+      if (mock.mode === 'spy' && !isStubProxy) {
+        return NOT_INTERCEPTED; // delegate unmocked method to real bytecode!
+      }
+      // Stub mode unconfigured method -> neutral default
+      mock.hits++;
+      this.vm.trace(`CLASS-MOCK [stub-default] ${mock.className}.${name}${descriptor} (hit #${mock.hits})`);
+      this.onMockHit({
+        kind: 'class-mock',
+        id: mock.id,
+        target: mock.className,
+        mode: 'stub',
+        method: name,
+        descriptor,
+        hits: mock.hits,
+        defaultReturn: true,
+      });
+      return await this._neutralStubDefault(retDesc);
+    }
+
+    // Matched configured rule!
+    mock.hits++;
+    rule.hits = (rule.hits || 0) + 1;
+    this.vm.trace(`CLASS-MOCK [${mock.mode}] ${mock.className}.${name}${descriptor} (hit #${mock.hits})`);
+    this.vm.log('I', 'MicronautLab.Mock', `Class mock [${mock.mode}] hit: ${mock.className}.${name}${descriptor} (#${mock.hits})`);
+    this.onMockHit({
+      kind: 'class-mock',
+      id: mock.id,
+      target: mock.className,
+      mode: mock.mode,
+      method: name,
+      descriptor,
+      hits: mock.hits,
+    });
+
+    if (rule.throwClass) {
+      throw this.vm.createJavaThrown(
+        rule.throwClass.replace(/\./g, '/'),
+        rule.throwMessage || `Mocked exception from ${mock.className}.${name}`
+      );
+    }
+
+    if (retDesc === 'V') return undefined;
+
+    // Resolve generic return signature if available on the class/interface so List<T>/Optional<T> deserialize cleanly
+    let genericRet = null;
+    const resolved = this.vm.resolveMethod(meta.beanClass, name, descriptor)
+      || (meta.targetClass !== meta.beanClass ? this.vm.resolveMethod(meta.targetClass, name, descriptor) : null)
+      || this.vm.resolveMethod(className, name, descriptor);
+    if (resolved?.method?.signature) {
+      genericRet = parseMethodGenericSignature(resolved.method.signature)?.ret || null;
+    }
+
+    const parsedJson = this._parseReturnJson(rule.returnJson, retDesc);
+    return await jsJsonToJvm(this.vm, parsedJson, retDesc, genericRet);
   }
 
   registerHostClasses() {
@@ -563,6 +861,25 @@ export class MicronautRuntime {
         }
       }
     }
+
+    // Check DI Class Mock before real bean instantiation
+    const classMock = this._findClassMockFor(targetName)
+      || (targetName !== internalName ? this._findClassMockFor(internalName) : null);
+    if (classMock) {
+      if (classMock.mode === 'source') {
+        throw new Error(
+          `Custom Java source compilation for ${classMock.className} (mode: "source") requires the Local Java (OpenJDK 21) engine; Browser JS VM cannot compile Java source (switch to Local Java or use "stub"/"spy" mode).`
+        );
+      }
+      if (classMock.mode === 'stub') {
+        const proxyClass = this.beanDefs.has(targetName) ? targetName : internalName;
+        const proxy = this._createStubProxy(proxyClass, classMock);
+        this.beans.set(proxyClass, proxy);
+        if (proxyClass !== internalName) this.beans.set(internalName, proxy);
+        return proxy;
+      }
+    }
+
     const def = this.beanDefs.get(targetName);
     if (!def) {
       throw new Error(`No Micronaut bean found for type ${internalName.replace(/\//g, '.')}`);
@@ -637,12 +954,24 @@ export class MicronautRuntime {
     this.beans.set(targetName, inst);
     if (targetName !== internalName) this.beans.set(internalName, inst);
 
-    // Run @PostConstruct methods via real JVM bytecode
+    // If a spy class mock matches this bean, wrap/register it BEFORE @PostConstruct or after?
+    // Run @PostConstruct on the real bean first, then activate spy interception for runtime calls!
     for (const m of cf.methods) {
       if (findAnnotation(m.annotations, 'jakarta/annotation/PostConstruct', 'javax/annotation/PostConstruct')) {
         this.vm.trace(`Executing @PostConstruct ${targetName.replace(/\//g, '.')}.${m.name}()`);
         await this.vm.invoke(targetName, m.name, m.descriptor, inst, [], false);
       }
+    }
+
+    if (classMock && classMock.mode === 'spy') {
+      this._mockedInstances.set(inst, {
+        mode: 'spy',
+        mockId: classMock.id,
+        targetClass: classMock.internalName,
+        beanClass: targetName,
+      });
+      this.vm._classMockInterceptor = this._interceptMethodCall.bind(this);
+      this.vm.trace(`CLASS-MOCK [spy] attached spy to real bean ${targetName.replace(/\//g, '.')} (rule=${classMock.className}, id=${classMock.id})`);
     }
 
     stack.delete(targetName);
@@ -1068,12 +1397,29 @@ export class MicronautRuntime {
 
   describeBeans() {
     const out = [];
+    const seen = new Set();
     for (const [clsName, def] of this.beanDefs) {
+      seen.add(clsName);
       const anns = def.cf.annotations.map((a) => `@${a.type.split('/').pop()}`);
+      const inst = this.beans.get(clsName);
+      const mockMeta = inst ? this._mockedInstances.get(inst) : null;
+      const activeMock = mockMeta ? this.classMocks.find((m) => m.enabled && m.id === mockMeta.mockId) : null;
       out.push({
         className: clsName.replace(/\//g, '.'),
         annotations: anns,
         instantiated: this.beans.has(clsName),
+        mockMode: activeMock ? activeMock.mode : (inst?.nativeData?.kind === 'class-mock' ? 'stub' : null),
+      });
+    }
+    // Include injected stub-only mock beans that had no @Bean class definition in the JAR
+    for (const [clsName, inst] of this.beans) {
+      if (seen.has(clsName) || inst?.nativeData?.kind !== 'class-mock') continue;
+      seen.add(clsName);
+      out.push({
+        className: clsName.replace(/\//g, '.'),
+        annotations: ['@MockStub'],
+        instantiated: true,
+        mockMode: 'stub',
       });
     }
     return out;

@@ -23,7 +23,15 @@ export async function runBytecodeMethod(vm, cls, method, locals) {
   const v = new DataView(c.buffer, c.byteOffset, c.byteLength);
   const cp = cls.classFile.constantPool;
   const stack = [];
-  const frame = { cls, method, locals, stack, pc: 0, lastPc: 0 };
+  const frame = {
+    cls,
+    method,
+    locals,
+    stack,
+    receiver: (method.accessFlags & ACC.STATIC) ? null : locals[0],
+    pc: 0,
+    lastPc: 0,
+  };
   vm.activeFrames.push(frame);
 
   let sliceCount = 0;
@@ -48,6 +56,13 @@ export async function runBytecodeMethod(vm, cls, method, locals) {
   try {
     while (frame.pc < c.length) {
       frame.lastPc = frame.pc;
+      if (vm.debugger !== null) {
+        const dbg = vm.debugger;
+        if (method._debugMask?.[frame.pc] || dbg.stepping || dbg.pauseRequested || dbg.hasPendingReturn) {
+          const early = await dbg._onInstruction(frame);
+          if (early !== undefined) return early.value;
+        }
+      }
       vm.instructionCount++;
       if (vm.instructionCount > vm.maxInstructions) {
         throw new ExecutionBudgetError(vm.instructionCount, vm.maxInstructions, vm.captureStack());
@@ -526,6 +541,9 @@ export async function runBytecodeMethod(vm, cls, method, locals) {
             throw new UnsatisfiedApiError('JVM opcode', `0x${op.toString(16)}`, vm.captureStack());
         }
       } catch (err) {
+        if (vm.debugger !== null && err instanceof JavaThrown && vm.debugger.wantsExceptions()) {
+          await vm.debugger._onException(frame, err);
+        }
         if (!throwInFrame(err)) throw err;
       }
     }

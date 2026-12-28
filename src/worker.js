@@ -5,14 +5,20 @@ import { JarArchive, isLibraryPackage } from './zip/jar-reader.js';
 import { parseClassFile, disassembleClass } from './jvm/classfile.js';
 import { Jvm } from './jvm/vm.js';
 import { registerStdlib } from './jvm/stdlib/index.js';
+import { createCodeService, runCodeService } from './jvm/code-service.js';
+import { JavaDebugger, DebuggerError } from './jvm/debugger.js';
+import { SharedDebugChannel } from './jvm/debug-channel.js';
 import { MicronautRuntime } from './micronaut/runtime.js';
 import { NetworkPolicy } from './network-policy.js';
 import { parseKeyValueLines } from './config-bundle.js';
 
-export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined } = {}) {
+export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined, postRaw = null } = {}) {
   let jar = null;
   let vm = null;
   let runtime = null;
+  let codeSvc = null;
+  let dbg = null;
+  let debugChannel = null;
   let policy = new NetworkPolicy({
     fetchImpl,
     onNetworkEvent: (ev) => onEvent({ type: 'network', entry: ev }),
@@ -34,9 +40,51 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined 
     });
   }
 
-  async function loadAndRun({ bytes, fileName = 'app.jar', config = {} }) {
+  function ensureCodeService() {
+    if (!jar) {
+      throw Object.assign(new Error('No JAR loaded'), { code: 'no-jar' });
+    }
+    if (!codeSvc || codeSvc.jar !== jar) {
+      codeSvc = createCodeService({ jar, vm });
+    }
+    return codeSvc;
+  }
+
+  function detachExistingDebugger() {
+    if (dbg) {
+      try { dbg.detach(); } catch { /* ignore */ }
+      dbg = null;
+    }
+    if (debugChannel) {
+      try { debugChannel.close(); } catch { /* ignore */ }
+      debugChannel = null;
+    }
+  }
+
+  /**
+   * Opens a JarArchive in the Worker for Code Service inspection ONLY (Java decompiler,
+   * bytecode disassembly, search, files) without starting the JS JVM — used when executing
+   * the JAR on Local Java (OpenJDK 21).
+   */
+  async function loadJarForInspection({ bytes, fileName = 'app.jar' }) {
+    detachExistingDebugger();
     cancelled = false;
-    currentConfig = config;
+    vm = null;
+    runtime = null;
+    jar = new JarArchive(bytes, fileName);
+    codeSvc = createCodeService({ jar });
+    const summary = jar.summary();
+    return {
+      jarSummary: summary,
+      fileName,
+      inspectionOnly: true,
+    };
+  }
+
+  async function loadAndRun({ bytes, fileName = 'app.jar', config = {}, debugAttach: attachOpts = null, breakpoints = null }) {
+    detachExistingDebugger();
+    cancelled = false;
+    currentConfig = config || {};
     const t0 = performance.now();
 
     onEvent({ type: 'progress', phase: 'reading', value: 0.1, detail: `Indexing JAR archive (${fileName})…` });
@@ -46,10 +94,10 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined 
     onEvent({ type: 'trace', at: Date.now(), message: `JAR opened: ${fileName} (${summary.totalClasses} classes, ${summary.appClassesCount} app classes, Main-Class=${summary.mainClass || 'auto'}) in ${tRead}ms` });
 
     onEvent({ type: 'progress', phase: 'vm', value: 0.35, detail: 'Initializing JVM & JDK 21 standard library…' });
-    applyConfigToPolicy(config);
+    applyConfigToPolicy(currentConfig);
 
-    const execCfg = config.execution || {};
-    const svcCfg = config.service || {};
+    const execCfg = currentConfig.execution || {};
+    const svcCfg = currentConfig.service || {};
     const profiles = String(svcCfg.profiles || '').split(',').map((s) => s.trim()).filter(Boolean);
     const customProps = parseKeyValueLines(svcCfg.propertiesText || '');
     const customEnv = parseKeyValueLines(svcCfg.envText || '');
@@ -67,17 +115,31 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined 
     });
     vm.setEnvVars(customEnv);
     vm.setSystemProperties(customProps);
-    vm.setMethodOverrides(config.debugging?.methodOverrides || []);
+    vm.setMethodOverrides(currentConfig.debugging?.methodOverrides || []);
 
     registerStdlib(vm);
+
+    codeSvc = createCodeService({ jar, vm });
 
     runtime = new MicronautRuntime(vm, {
       profiles,
       properties: customProps,
       portOverride,
+      classMocks: currentConfig.debugging?.classMocks || [],
+      onMockHit: (ev) => onEvent({ type: 'mock_hit', ...ev }),
     });
     runtime.registerHostClasses();
     vm.micronautRuntime = runtime;
+
+    // Optional early debugger attach & startup breakpoints
+    if (attachOpts || (Array.isArray(breakpoints) && breakpoints.length)) {
+      debugAttach(typeof attachOpts === 'object' && attachOpts !== null ? attachOpts : {});
+      if (Array.isArray(breakpoints)) {
+        for (const bp of breakpoints) {
+          try { dbg.setBreakpoint(bp); } catch { /* skip invalid startup bp */ }
+        }
+      }
+    }
 
     onEvent({ type: 'progress', phase: 'boot', value: 0.65, detail: 'Executing Main-Class bytecode & Micronaut DI container…' });
 
@@ -99,6 +161,8 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined 
     onEvent({ type: 'progress', phase: 'ready', value: 1, detail: `Ready in ${totalMs}ms` });
 
     return {
+      engine: 'browser-js',
+      javaVersion: vm.systemProperties.get('java.version') || '21.0.12-lab',
       jarSummary: summary,
       appName: runtime.appName,
       port: runtime.port,
@@ -108,6 +172,8 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined 
       beans: runtime.describeBeans(),
       memory: vm.memoryStats(),
       stubbedApis: [...vm.stubbedApis.values()],
+      mockStats: runtime.getClassMockStats(),
+      classMocks: runtime.getClassMockStats(),
       bootMs: totalMs,
     };
   }
@@ -144,6 +210,8 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined 
       memory: vm.memoryStats(),
       stubbedApis: [...vm.stubbedApis.values()],
       methodOverrides: [...vm.methodOverrides.values()],
+      mockStats: runtime.getClassMockStats(),
+      classMocks: runtime.getClassMockStats(),
     };
   }
 
@@ -156,6 +224,92 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined 
       if (config.execution?.maxHeapObjects) vm.maxHeapObjects = config.execution.maxHeapObjects;
       if (config.debugging?.methodOverrides) vm.setMethodOverrides(config.debugging.methodOverrides);
     }
+    if (runtime && config.debugging?.classMocks) {
+      runtime.setClassMocks(config.debugging.classMocks);
+    }
+  }
+
+  function updateClassMocks(classMocks) {
+    currentConfig = {
+      ...currentConfig,
+      debugging: { ...(currentConfig.debugging || {}), classMocks: Array.isArray(classMocks) ? classMocks : [] },
+    };
+    const mockStats = runtime ? runtime.setClassMocks(currentConfig.debugging.classMocks) : [];
+    return { ok: true, mockStats, classMocks: mockStats };
+  }
+
+  function updateMethodOverrides(methodOverrides) {
+    const list = Array.isArray(methodOverrides) ? methodOverrides : [];
+    currentConfig = {
+      ...currentConfig,
+      debugging: { ...(currentConfig.debugging || {}), methodOverrides: list },
+    };
+    if (vm) vm.setMethodOverrides(list);
+    return { ok: true, methodOverrides: vm ? [...vm.methodOverrides.values()] : [] };
+  }
+
+  // ---- Debugger API ----
+
+  function debugAttach({ suspend = 'all', channel = null } = {}) {
+    if (!vm) {
+      throw new DebuggerError('no-vm', 'No Browser JS JVM is running.');
+    }
+    if (dbg && dbg.attached) {
+      if (channel && !dbg.channel && typeof postRaw === 'function') {
+        debugChannel = new SharedDebugChannel(channel, postRaw);
+        dbg.channel = debugChannel;
+      }
+      return dbg.state();
+    }
+    if (channel && typeof postRaw === 'function') {
+      debugChannel = new SharedDebugChannel(channel, postRaw);
+    }
+    dbg = new JavaDebugger(vm, {
+      suspend,
+      channel: debugChannel,
+      onEvent: (ev) => onEvent({ type: 'debug-event', event: ev }),
+      codeService: (op, args) => runCodeService(ensureCodeService(), op, args),
+    });
+    return dbg.attach();
+  }
+
+  async function debug(cmd, args = {}) {
+    const command = String(cmd ?? '').replace(/^debug-/, '');
+    if (command === 'attach') return debugAttach(args);
+    if (command === 'state' && (!dbg || !dbg.attached)) {
+      return {
+        attached: false,
+        engine: 'browser-js',
+        paused: false,
+        held: [],
+        inPlace: false,
+        channel: false,
+        breakpoints: [],
+        stops: [],
+      };
+    }
+    if (command === 'detach' && (!dbg || !dbg.attached)) {
+      return { detached: true };
+    }
+    if (!dbg || !dbg.attached) {
+      throw new DebuggerError('not-attached', 'Debugger is not attached.');
+    }
+    const out = dbg.execute(command, args);
+    const res = out && typeof out.then === 'function' ? await out : out;
+    if (command === 'detach') {
+      if (debugChannel) {
+        try { debugChannel.close(); } catch { /* ignore */ }
+        debugChannel = null;
+      }
+      dbg = null;
+    }
+    return res;
+  }
+
+  // ---- Code Service & Legacy Code Inspection ----
+
+  function codeService(op, args = {}) {
+    return runCodeService(ensureCodeService(), op, args);
   }
 
   function listCodeEntries({ includeLibraries = false } = {}) {
@@ -189,6 +343,13 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined 
     };
   }
 
+  function stop() {
+    cancelled = true;
+    detachExistingDebugger();
+    if (runtime) runtime.started = false;
+    return { stopped: true };
+  }
+
   function cancel() {
     cancelled = true;
   }
@@ -196,22 +357,48 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined 
   function getState() {
     return {
       running: Boolean(runtime?.started),
+      engine: 'browser-js',
+      javaVersion: vm?.systemProperties?.get('java.version') || null,
       appName: runtime?.appName || null,
       port: runtime?.port || 8080,
       memory: vm?.memoryStats() || null,
       stubbedApis: vm ? [...vm.stubbedApis.values()] : [],
+      mockStats: runtime ? runtime.getClassMockStats() : [],
+      classMocks: runtime ? runtime.getClassMockStats() : [],
+      debuggerState: dbg?.attached ? dbg.state() : { attached: false, engine: 'browser-js', paused: false, held: [], inPlace: false, channel: false, breakpoints: [], stops: [] },
       routes: runtime ? runtime.router.describeRoutes() : [],
       beans: runtime ? runtime.describeBeans() : [],
     };
   }
 
-  return { loadAndRun, handleRequest, updateConfig, listCodeEntries, inspectCode, cancel, getState };
+  return {
+    loadAndRun,
+    loadJarForInspection,
+    handleRequest,
+    updateConfig,
+    updateClassMocks,
+    updateMethodOverrides,
+    debugAttach,
+    debug,
+    codeService,
+    listCodeEntries,
+    inspectCode,
+    stop,
+    cancel,
+    getState,
+    get vm() { return vm; },
+    get runtime() { return runtime; },
+    get jar() { return jar; },
+    get debugger() { return dbg; },
+  };
 }
 
 // ---- Web Worker Message Loop ----
 if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typeof window === 'undefined') {
+  const postRaw = (msg) => self.postMessage(msg);
   const session = createEngineSession({
     onEvent: (ev) => self.postMessage({ kind: 'event', event: ev }),
+    postRaw,
   });
 
   self.onmessage = async (e) => {
@@ -224,6 +411,9 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typ
         case 'loadAndRun':
           result = await session.loadAndRun(payload);
           break;
+        case 'loadJarForInspection':
+          result = await session.loadJarForInspection(payload);
+          break;
         case 'handleRequest':
           result = await session.handleRequest(payload);
           break;
@@ -231,11 +421,29 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typ
           session.updateConfig(payload);
           result = { ok: true };
           break;
+        case 'updateClassMocks':
+          result = session.updateClassMocks(payload?.classMocks ?? payload);
+          break;
+        case 'updateMethodOverrides':
+          result = session.updateMethodOverrides(payload?.methodOverrides ?? payload);
+          break;
+        case 'debugAttach':
+          result = session.debugAttach(payload || {});
+          break;
+        case 'debug':
+          result = await session.debug(payload?.cmd ?? payload?.name, payload?.args || {});
+          break;
+        case 'codeService':
+          result = session.codeService(payload?.op, payload?.args || {});
+          break;
         case 'listCode':
           result = session.listCodeEntries(payload || {});
           break;
         case 'inspectCode':
           result = session.inspectCode(payload);
+          break;
+        case 'stop':
+          result = session.stop();
           break;
         case 'cancel':
           session.cancel();
@@ -255,6 +463,7 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typ
         ok: false,
         error: {
           name: err?.name || 'Error',
+          code: err?.code || undefined,
           message: err?.message || String(err),
           stack: err?.stack || '',
           javaStack: err?.javaStack || null,
