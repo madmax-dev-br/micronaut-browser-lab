@@ -1323,13 +1323,14 @@ export function createCodeBrowser({
     const fields = Array.isArray(i.fields) ? i.fields : [];
     const methods = Array.isArray(i.methods) ? i.methods : [];
 
+    const javaVer = i.javaRelease ?? i.classVersion;
     const dl = h('dl', { class: 'cb-dl' },
       ...[
         ['Class', `${i.flags || i.accessFlags || ''} ${i.name || d.name}`.trim()],
         ['Superclass', sup ? link(sup) : '—'],
         ['Interfaces', ifaces.length ? h('span', {}, ...ifaces.flatMap((x, idx) => [idx ? ', ' : '', link(x)])) : '—'],
         ['Source file', i.source || i.sourceFile || '—'],
-        ['Bytecode', i.classVersion ? `Java ${i.classVersion}` : (d.file || '—')],
+        ['Bytecode', javaVer ? `Java ${javaVer}` : (d.file || '—')],
         ['Annotations', anns.length ? anns.map((a) => typeof a === 'string' ? a : (a.type || JSON.stringify(a))).join('\n') : '—'],
       ].flatMap(([k, v]) => [h('dt', { text: k }), h('dd', {}, v)])
     );

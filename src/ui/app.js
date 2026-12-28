@@ -40,8 +40,14 @@ function loadSavedConfig() {
     const base = res.ok ? res.config : defaultConfig();
     return normalizeConfig({
       ...base,
-      execution: { ...base.execution, ...(parsed?.execution?.engine ? { engine: parsed.execution.engine } : {}) },
-      debugging: { ...base.debugging, ...(Array.isArray(parsed?.debugging?.classMocks) ? { classMocks: parsed.debugging.classMocks } : {}) },
+      execution: {
+        ...base.execution,
+        ...(base.execution?.engine === undefined && parsed?.execution?.engine !== undefined ? { engine: parsed.execution.engine } : {}),
+      },
+      debugging: {
+        ...base.debugging,
+        ...(base.debugging?.classMocks === undefined && Array.isArray(parsed?.debugging?.classMocks) ? { classMocks: parsed.debugging.classMocks } : {}),
+      },
     });
   } catch {
     return normalizeConfig(defaultConfig());
@@ -106,8 +112,6 @@ const workerClient = new MicronautWorkerClient(workerUrl, {
       pushNetwork(ev.entry);
     } else if (ev.type === 'mock_hit' || ev.type === 'mock-hit') {
       handleMockHit(ev);
-    } else if (ev.type === 'debug-event' || ev.type === 'debug_event') {
-      debuggerController.handleEvent(ev.event || ev);
     }
   },
 });
@@ -447,6 +451,7 @@ async function startCurrentJar() {
   state.network = [];
   state.stubbedApis = [];
   state.discoveredClasses = [];
+  const wasAttached = debuggerController.attached;
   debuggerController.onJarStopped();
   codeBrowser.reset();
 
@@ -494,7 +499,7 @@ async function startCurrentJar() {
       $('operation-progress').value = 0.2;
 
       const savedBps = debuggerController.storedFor(state.jarFileName);
-      const wantDebug = savedBps.length > 0 || debuggerController.attached;
+      const wantDebug = savedBps.length > 0 || wasAttached;
 
       // Load JAR into Web Worker strictly for Code Browser decompilation/search/bytecode inspection
       const inspectPromise = loadJarIntoWorkerForInspection(state.jarBytes, state.jarFileName)
@@ -1714,8 +1719,14 @@ $('cfg-import-file').addEventListener('change', async (e) => {
   try { parsed = JSON.parse(rawText); } catch { /* ignore */ }
   state.config = normalizeConfig({
     ...res.config,
-    execution: { ...res.config.execution, ...(parsed?.config?.execution?.engine ? { engine: parsed.config.execution.engine } : {}) },
-    debugging: { ...res.config.debugging, ...(Array.isArray(parsed?.config?.debugging?.classMocks) ? { classMocks: parsed.config.debugging.classMocks } : {}) },
+    execution: {
+      ...res.config.execution,
+      ...(res.config.execution?.engine === undefined && parsed?.config?.execution?.engine !== undefined ? { engine: parsed.config.execution.engine } : {}),
+    },
+    debugging: {
+      ...res.config.debugging,
+      ...(res.config.debugging?.classMocks === undefined && Array.isArray(parsed?.config?.debugging?.classMocks) ? { classMocks: parsed.config.debugging.classMocks } : {}),
+    },
   });
   syncInputsFromConfig();
   onConfigMutated();

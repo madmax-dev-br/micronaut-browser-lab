@@ -41,20 +41,20 @@ export function pausedInfo(p, engine = null) {
 export function valueText(value, type = null) {
   if (value === null || value === undefined) return { text: 'null', kind: 'null', handle: null };
   if (typeof value === 'string') {
-    if (type && PRIMITIVES.has(type)) return { text: value, kind: 'number', handle: null };
     if (type === 'char') return { text: `'${value}'`, kind: 'string', handle: null };
+    if (type && PRIMITIVES.has(type)) return { text: value, kind: 'number', handle: null };
     return { text: JSON.stringify(value.length > 200 ? value.slice(0, 200) + '…' : value), kind: 'string', handle: null };
   }
   if (typeof value === 'number' || typeof value === 'bigint') return { text: String(value), kind: 'number', handle: null };
   if (typeof value === 'boolean') return { text: String(value), kind: 'boolean', handle: null };
   if (typeof value === 'object') {
-    if (value.$kind === 'list' || value.$kind === 'set') {
+    if (value.$kind === 'list' || value.$kind === 'set' || value.$kind === 'collection') {
       return { text: `${simpleName(value.$type ?? value.$kind)} (size ${value.size ?? '?'})`, kind: 'object', handle: value.$handle ?? null };
     }
     if (value.$kind === 'map') {
       return { text: `${simpleName(value.$type ?? 'Map')} (size ${value.size ?? '?'})`, kind: 'object', handle: value.$handle ?? null };
     }
-    if (value.$kind === 'array' || Array.isArray(value.items)) {
+    if (value.$kind === 'array' || Array.isArray(value.elements) || Array.isArray(value.items)) {
       return { text: `${value.$type ?? 'array'}[${value.length ?? value.size ?? '?'}]`, kind: 'object', handle: value.$handle ?? null };
     }
     if (value.$type) {
@@ -929,13 +929,15 @@ export function createDebuggerUi({
   function objectRows(obj, depth) {
     if (!obj) return h('p', { class: 'dbg-empty', text: '…' });
     if (obj.error) return h('p', { class: 'dbg-empty v-error', text: obj.error });
-    const entries = obj.fields
-      ? Object.entries(obj.fields)
+    const fieldEntries = obj.fields && typeof obj.fields === 'object' ? Object.entries(obj.fields) : [];
+    const seqEntries = Array.isArray(obj.elements)
+      ? obj.elements.map((item, i) => [`[${i}]`, item])
       : Array.isArray(obj.items)
         ? obj.items.map((item, i) => [Array.isArray(item) ? String(item[0]) : `[${i}]`, Array.isArray(item) ? item[1] : item])
         : Array.isArray(obj.entries)
           ? obj.entries.map((e) => [JSON.stringify(e.key ?? e[0]), e.value ?? e[1]])
           : [];
+    const entries = [...fieldEntries, ...seqEntries];
     const list = h('ul', { class: 'dbg-list dbg-fields', style: `--depth:${depth}` },
       ...entries.slice(0, 100).map(([name, val]) => {
         const shown = valueText(val);
