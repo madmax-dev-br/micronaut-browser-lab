@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Lightweight static HTTP server for Micronaut Browser Lab (127.0.0.1:8772 by default).
+// Sends COOP/COEP headers so SharedArrayBuffer works cleanly for in-place Browser JS VM debugging.
 
 import http from 'node:http';
 import { createReadStream, existsSync, statSync } from 'node:fs';
@@ -39,9 +40,11 @@ const server = http.createServer((req, res) => {
   res.setHeader('Content-Type', MIME[extname(filePath).toLowerCase()] || 'application/octet-stream');
   res.setHeader('Content-Length', String(stat.size));
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
   createReadStream(filePath).pipe(res);
 });
 
 server.listen(port, '127.0.0.1', () => {
-  console.log(`[micronaut-browser-lab] Serving dist/ at http://127.0.0.1:${port}/`);
+  console.log(`[micronaut-browser-lab] Serving dist/ at http://127.0.0.1:${port}/ (COOP/COEP enabled)`);
 });

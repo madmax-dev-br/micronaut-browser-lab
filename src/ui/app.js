@@ -1,19 +1,64 @@
 // Micronaut Browser Lab UI Controller.
+// Supports Dual-Engine execution (Local OpenJDK 21 + JDWP via companion relay OR Browser JS Bytecode VM in Web Worker),
+// DI Class Mocking (stub / spy / custom Java source), Code Browser (Java decompiler + Bytecode + Info), and Unified Debugger.
 
 import { MicronautWorkerClient } from '../worker-client.js';
 import { RelayServiceClient, DEFAULT_RELAY_ORIGIN } from '../relay-client.js';
 import { defaultConfig, exportConfigBundle, validateConfigBundle } from '../config-bundle.js';
 import { buildDiagnosticsReport, buildCompactSummary, formatBytes } from '../diagnostics.js';
 import { exportHar12 } from '../network-policy.js';
+import { createCodeBrowser, createCodeBrowserApi, toDotted } from './code-browser.js';
+import { createDebuggerController } from './debugger-controller.js';
+import { createDebuggerUi } from './debugger-ui.js';
 
 const $ = (id) => document.getElementById(id);
 const STORAGE_KEY = 'mlab-config-v1';
 const LEVEL_RANK = { V: 0, D: 1, I: 2, W: 3, E: 4 };
 
+function normalizeConfig(cfg) {
+  const base = defaultConfig();
+  const merged = {
+    service: { ...base.service, ...(cfg?.service || {}) },
+    network: { ...base.network, ...(cfg?.network || {}) },
+    execution: { engine: 'auto', ...base.execution, ...(cfg?.execution || {}) },
+    debugging: { classMocks: [], ...base.debugging, ...(cfg?.debugging || {}) },
+  };
+  if (!['auto', 'local-java', 'browser-js'].includes(merged.execution.engine)) {
+    merged.execution.engine = 'auto';
+  }
+  if (!Array.isArray(merged.debugging.classMocks)) merged.debugging.classMocks = [];
+  if (!Array.isArray(merged.debugging.methodOverrides)) merged.debugging.methodOverrides = [];
+  return merged;
+}
+
+function loadSavedConfig() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return normalizeConfig(defaultConfig());
+    const parsed = JSON.parse(raw);
+    const res = validateConfigBundle({ schema: 'micronaut-browser-lab-config-v1', config: parsed });
+    const base = res.ok ? res.config : defaultConfig();
+    return normalizeConfig({
+      ...base,
+      execution: { ...base.execution, ...(parsed?.execution?.engine ? { engine: parsed.execution.engine } : {}) },
+      debugging: { ...base.debugging, ...(Array.isArray(parsed?.debugging?.classMocks) ? { classMocks: parsed.debugging.classMocks } : {}) },
+    });
+  } catch {
+    return normalizeConfig(defaultConfig());
+  }
+}
+
+function saveConfig() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state.config)); } catch { /* ignore */ }
+}
+
 const state = {
   config: loadSavedConfig(),
   running: false,
   loading: false,
+  activeEngine: null, // 'local-java' | 'browser-js' | null
+  javaVersion: null,
+  localServiceUrl: null,
   jarBytes: null,
   jarFileName: null,
   jarSummary: null,
@@ -23,6 +68,7 @@ const state = {
   properties: {},
   routes: [],
   beans: [],
+  discoveredClasses: [],
   memory: null,
   stubbedApis: [],
   lastError: null,
@@ -30,50 +76,38 @@ const state = {
   logs: [],
   network: [],
   relay: { connected: false, bridgeOpen: false, relayOrigin: DEFAULT_RELAY_ORIGIN, serviceUrl: null, servicePort: null, replaced: false },
+  localJava: null,
+  downloadingJdk: false,
+  pausedInfo: null,
+  lastAutoOpenedPauseKey: null,
   lastResponse: null,
   resTab: 'body',
   activeDock: null,
-  codeEntries: null,
-  activeCodeItem: null,
   examples: [],
 };
-
-function loadSavedConfig() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return defaultConfig();
-    const res = validateConfigBundle({ schema: 'micronaut-browser-lab-config-v1', config: JSON.parse(raw) });
-    return res.ok ? res.config : defaultConfig();
-  } catch {
-    return defaultConfig();
-  }
-}
-
-function saveConfig() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state.config)); } catch { /* ignore */ }
-}
 
 // ---- Worker & Relay Clients ----
 
 const workerUrl = new URL('../worker.js', import.meta.url);
 const workerClient = new MicronautWorkerClient(workerUrl, {
   onEvent(ev) {
+    if (!ev) return;
     if (ev.type === 'progress') {
-      $('operation-panel').hidden = false;
-      $('operation-message').textContent = ev.detail || 'Working…';
-      $('operation-progress').value = ev.value ?? 0.5;
+      if (state.loading) {
+        $('operation-panel').hidden = false;
+        $('operation-message').textContent = ev.detail || 'Working…';
+        $('operation-progress').value = ev.value ?? 0.5;
+      }
     } else if (ev.type === 'trace') {
-      state.trace.push({ at: ev.at || Date.now(), message: ev.message });
-      if (state.trace.length > 2000) state.trace.shift();
-      renderTrace();
+      pushTrace({ at: ev.at || Date.now(), message: ev.message });
     } else if (ev.type === 'log') {
-      state.logs.push(ev.entry);
-      if (state.logs.length > 3000) state.logs.shift();
-      renderLogs();
+      pushLog(ev.entry);
     } else if (ev.type === 'network') {
-      state.network.push(ev.entry);
-      if (state.network.length > 1000) state.network.shift();
-      renderNetwork();
+      pushNetwork(ev.entry);
+    } else if (ev.type === 'mock_hit' || ev.type === 'mock-hit') {
+      handleMockHit(ev);
+    } else if (ev.type === 'debug-event' || ev.type === 'debug_event') {
+      debuggerController.handleEvent(ev.event || ev);
     }
   },
 });
@@ -81,13 +115,56 @@ const workerClient = new MicronautWorkerClient(workerUrl, {
 const relayClient = new RelayServiceClient({
   onStatus(info) {
     state.relay = info;
+    if (info.localJava !== undefined) state.localJava = info.localJava;
     renderRelayStatus();
-    if (state.running) {
+    renderLocalJavaStatus();
+    if (state.running && state.activeEngine === 'browser-js') {
       pushConfigToWorker();
     }
   },
+  onLocalJavaStatus(lj) {
+    state.localJava = lj;
+    renderLocalJavaStatus();
+  },
+  onLocalProgress(ev) {
+    if (state.loading) {
+      $('operation-panel').hidden = false;
+      $('operation-message').textContent = ev.detail || 'Starting Local Java…';
+      if (typeof ev.value === 'number') $('operation-progress').value = ev.value;
+    }
+  },
+  onLocalLog(entry) {
+    pushLog(entry);
+  },
+  onLocalTrace(entry) {
+    pushTrace(entry);
+  },
+  onLocalNetwork(entry) {
+    pushNetwork(entry);
+  },
+  onLocalMockHit(hit) {
+    handleMockHit(hit);
+  },
+  onLocalDebugEvent(ev) {
+    debuggerController.handleEvent(ev);
+  },
+  onLocalError(err) {
+    showError(err);
+  },
+  onLocalStopped(info) {
+    if (state.activeEngine === 'local-java' && state.running) {
+      state.running = false;
+      state.localServiceUrl = null;
+      debuggerController.onJarStopped();
+      $('btn-stop').disabled = true;
+      $('runtime-badge').className = 'runtime-badge';
+      $('runtime-badge').innerHTML = '<span></span> Stopped';
+      setStatus('idle', `Local Java process exited (code=${info?.code ?? 0})`);
+      renderRelayStatus();
+    }
+  },
   async onInboundRequest(req) {
-    if (!state.running) {
+    if (!state.running || state.activeEngine !== 'browser-js') {
       return {
         status: 503,
         statusText: 'Service Unavailable',
@@ -99,11 +176,94 @@ const relayClient = new RelayServiceClient({
     if (res.memory) { state.memory = res.memory; renderMemory(); }
     if (res.stubbedApis) state.stubbedApis = res.stubbedApis;
     if (res.methodOverrides) updateOverrideHits(res.methodOverrides);
+    if (res.classMocks) updateClassMockHits(res.classMocks);
     return res;
   },
 });
 
+// ---- Code Browser & Unified Debugger ----
+
+const codeBrowser = createCodeBrowser({
+  root: $('pane-code'),
+  vm: workerClient,
+  trace: (msg) => pushTrace({ at: Date.now(), message: msg }),
+  isVisible: () => state.activeDock === 'code',
+  onEnsureVisible: () => { if (state.activeDock !== 'code') openDock('code', true); },
+});
+const codeBrowserApi = createCodeBrowserApi(codeBrowser);
+
+const debuggerController = createDebuggerController({
+  workerClient,
+  relayClient,
+  getActiveEngine: () => state.activeEngine,
+  getJarName: () => state.jarFileName,
+  trace: (msg) => pushTrace({ at: Date.now(), message: msg }),
+});
+
+// Wire Worker direct onDebugEvent callback (matching browser-vm's worker-client.js contract)
+workerClient.onDebugEvent = (ev) => debuggerController.handleEvent(ev);
+
+const debuggerUi = createDebuggerUi({
+  root: $('pane-code'),
+  api: codeBrowserApi,
+  controller: debuggerController,
+  isVisible: () => state.activeDock === 'code',
+  onEnsureVisible: () => { if (state.activeDock !== 'code') openDock('code', true); },
+  page: { paused: updatePausedIndicators },
+});
+
+function updatePausedIndicators(info) {
+  state.pausedInfo = info;
+  const chip = $('paused-chip');
+  const banner = $('paused-banner');
+  const badge = $('dock-paused-badge');
+
+  if (!info) {
+    chip.hidden = true;
+    banner.hidden = true;
+    badge.hidden = true;
+    state.lastAutoOpenedPauseKey = null;
+    return;
+  }
+
+  const engLabel = info.engine === 'local-java' ? 'Local Java · JDWP' : 'Browser JS VM';
+  chip.hidden = false;
+  chip.textContent = `Paused · ${info.where}`;
+  chip.title = `Paused in debugger (${info.reason}) — click to inspect`;
+
+  banner.hidden = false;
+  $('paused-banner-detail').textContent = `${info.where} · ${info.reason} · thread ${info.thread} · ${engLabel}`;
+
+  const pauseKey = `${info.where}|${info.reason}|${debuggerController.paused?.seq ?? ''}`;
+  if (state.activeDock !== 'code' && state.lastAutoOpenedPauseKey !== pauseKey) {
+    state.lastAutoOpenedPauseKey = pauseKey;
+    openDock('code', true);
+  }
+  badge.hidden = state.activeDock === 'code';
+}
+
+function pushTrace(entry) {
+  state.trace.push({ at: entry?.at || Date.now(), message: entry?.message ?? String(entry) });
+  if (state.trace.length > 2000) state.trace.shift();
+  renderTrace();
+}
+
+function pushLog(entry) {
+  if (!entry) return;
+  state.logs.push(entry);
+  if (state.logs.length > 3000) state.logs.shift();
+  renderLogs();
+}
+
+function pushNetwork(entry) {
+  if (!entry) return;
+  state.network.push(entry);
+  if (state.network.length > 1000) state.network.shift();
+  renderNetwork();
+}
+
 function updateOverrideHits(workerOverrides) {
+  if (!Array.isArray(workerOverrides)) return;
   const byTarget = new Map(workerOverrides.map((o) => [o.target, o.hits || 0]));
   for (const ov of state.config.debugging.methodOverrides) {
     if (byTarget.has(ov.target)) ov.hits = byTarget.get(ov.target);
@@ -111,7 +271,132 @@ function updateOverrideHits(workerOverrides) {
   renderRuleLists();
 }
 
-// ---- JAR Load & Run ----
+function updateClassMockHits(stats) {
+  if (!Array.isArray(stats)) return;
+  const byId = new Map();
+  const byClass = new Map();
+  for (const item of stats) {
+    if (item.id) byId.set(item.id, item.hits || 0);
+    if (item.className) byClass.set(item.className, item.hits || 0);
+  }
+  for (const cm of state.config.debugging.classMocks) {
+    if (cm.id && byId.has(cm.id)) cm.hits = byId.get(cm.id);
+    else if (byClass.has(cm.className)) cm.hits = byClass.get(cm.className);
+  }
+  renderRuleLists();
+}
+
+function handleMockHit(hit) {
+  if (!hit) return;
+  if (hit.kind === 'class-mock' || hit.kind === 'classMock') {
+    const cm = state.config.debugging.classMocks.find((m) => (hit.id && m.id === hit.id) || m.className === hit.target || m.className === hit.className);
+    if (cm) cm.hits = hit.hits ?? ((cm.hits || 0) + 1);
+  } else if (hit.kind === 'method-override' || hit.kind === 'methodOverride') {
+    const ov = state.config.debugging.methodOverrides.find((o) => o.target === hit.target);
+    if (ov) ov.hits = hit.hits ?? ((ov.hits || 0) + 1);
+  } else {
+    const cm = state.config.debugging.classMocks.find((m) => (hit.id && m.id === hit.id) || m.className === hit.target);
+    if (cm) cm.hits = hit.hits ?? ((cm.hits || 0) + 1);
+    const ov = state.config.debugging.methodOverrides.find((o) => o.target === hit.target);
+    if (ov) ov.hits = hit.hits ?? ((ov.hits || 0) + 1);
+  }
+  renderRuleLists();
+}
+
+// ---- Local Java Status & Download ----
+
+function renderLocalJavaStatus() {
+  const badge = $('local-java-badge');
+  const note = $('local-java-status');
+  const prog = $('local-java-progress');
+  const dlBtn = $('btn-download-jdk');
+  const lj = state.localJava;
+
+  if (!state.relay.connected) {
+    badge.className = 'local-java-badge';
+    badge.textContent = 'relay offline';
+    note.innerHTML = 'Start the local relay (<code>npm run relay</code> or <code>make start</code>) to use or download OpenJDK 21.';
+    prog.hidden = true;
+    dlBtn.disabled = true;
+    dlBtn.hidden = false;
+    dlBtn.textContent = 'Download local Java';
+    return;
+  }
+
+  if (state.downloadingJdk || lj?.downloading) {
+    badge.className = 'local-java-badge is-busy';
+    badge.textContent = 'downloading…';
+    note.textContent = lj?.detail || 'Downloading Adoptium Temurin OpenJDK 21 into .local-jdk/…';
+    prog.hidden = false;
+    prog.value = typeof lj?.progress === 'number' ? lj.progress : 0.1;
+    dlBtn.disabled = true;
+    dlBtn.hidden = false;
+    dlBtn.textContent = 'Downloading…';
+    return;
+  }
+
+  if (lj?.available) {
+    badge.className = 'local-java-badge is-ready';
+    badge.textContent = lj.version ? `JDK ${lj.version}` : 'installed';
+    note.textContent = `OpenJDK ${lj.version || '21'} installed (${lj.source || '.local-jdk'})${lj.agentReady ? ' · agent ready' : ''}.`;
+    prog.hidden = true;
+    dlBtn.hidden = true;
+    return;
+  }
+
+  badge.className = 'local-java-badge is-missing';
+  badge.textContent = 'not installed';
+  note.innerHTML = lj?.error
+    ? esc(lj.error)
+    : 'Not installed in <code>.local-jdk/</code> yet. Click <b>Download local Java</b> to install Adoptium Temurin OpenJDK 21 locally.';
+  prog.hidden = true;
+  dlBtn.hidden = false;
+  dlBtn.disabled = false;
+  dlBtn.textContent = 'Download local Java';
+}
+
+async function triggerLocalJavaDownload({ showOpPanel = false } = {}) {
+  if (state.downloadingJdk) return state.localJava;
+  state.downloadingJdk = true;
+  renderLocalJavaStatus();
+  if (showOpPanel) {
+    $('operation-panel').hidden = false;
+    $('operation-message').textContent = 'Downloading project-local OpenJDK 21…';
+    $('operation-progress').value = 0.05;
+  }
+  setStatus('loading', 'Downloading Adoptium Temurin OpenJDK 21 into .local-jdk/…');
+  try {
+    const finalStatus = await relayClient.downloadLocalJava({
+      onProgress(st) {
+        state.localJava = st;
+        renderLocalJavaStatus();
+        if (showOpPanel) {
+          $('operation-message').textContent = st.detail || 'Downloading OpenJDK 21…';
+          if (typeof st.progress === 'number') $('operation-progress').value = st.progress;
+        }
+      },
+    });
+    state.localJava = finalStatus;
+    setStatus('ok', `Local OpenJDK ${finalStatus?.version || '21'} installed and ready.`);
+    return finalStatus;
+  } catch (err) {
+    setStatus('error', `OpenJDK download failed: ${err?.message || err}`);
+    throw err;
+  } finally {
+    state.downloadingJdk = false;
+    if (showOpPanel) $('operation-panel').hidden = true;
+    renderLocalJavaStatus();
+  }
+}
+
+// ---- Dual-Engine Resolution & JAR Load/Run ----
+
+function resolveExecutionEngine() {
+  const pref = state.config.execution.engine || 'auto';
+  if (pref === 'browser-js') return 'browser-js';
+  if (pref === 'local-java') return 'local-java';
+  return (state.relay.connected && state.localJava?.available) ? 'local-java' : 'browser-js';
+}
 
 async function loadJarBytes(bytes, fileName) {
   state.jarBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -135,11 +420,25 @@ async function loadJarFromUrl(url, fileName) {
   }
 }
 
+async function loadJarIntoWorkerForInspection(bytes, fileName) {
+  const copy = bytes.slice();
+  if (typeof workerClient.loadJarForInspection === 'function') {
+    return workerClient.loadJarForInspection({ bytes: copy, fileName });
+  }
+  try {
+    return await workerClient.call('loadJarForInspection', { bytes: copy, fileName }, [copy.buffer]);
+  } catch {
+    return null;
+  }
+}
+
 async function startCurrentJar() {
   if (!state.jarBytes) return;
   if (state.loading) {
     workerClient.terminate();
+    relayClient.stopLocalJava();
   }
+
   state.loading = true;
   state.running = false;
   state.lastError = null;
@@ -147,36 +446,128 @@ async function startCurrentJar() {
   state.logs = [];
   state.network = [];
   state.stubbedApis = [];
-  state.codeEntries = null;
+  state.discoveredClasses = [];
+  debuggerController.onJarStopped();
+  codeBrowser.reset();
+
   $('error-panel').hidden = true;
   $('operation-panel').hidden = false;
-  $('operation-message').textContent = `Starting ${state.jarFileName}…`;
-  $('operation-progress').value = 0.1;
-  setStatus('loading', `Starting ${state.jarFileName} in Web Worker…`);
+  $('operation-message').textContent = `Preparing ${state.jarFileName}…`;
+  $('operation-progress').value = 0.08;
   renderTrace();
   renderLogs();
   renderNetwork();
 
   try {
+    let targetEngine = resolveExecutionEngine();
+    if (targetEngine === 'local-java') {
+      if (!state.relay.connected) {
+        await relayClient.probeNow({ manual: true });
+      }
+      if (!state.relay.connected) {
+        throw new Error(
+          `Local Java engine requires the local relay at ${state.config.network.relayOrigin}. `
+          + `Run "npm run relay" (or "make start") in the repository, or switch Controls › Execution › Engine to "Browser JS VM".`
+        );
+      }
+      if (!state.localJava?.available) {
+        await relayClient.checkLocalJava();
+      }
+      if (!state.localJava?.available) {
+        await triggerLocalJavaDownload({ showOpPanel: true });
+      }
+      if (!state.localJava?.available) {
+        throw new Error('Local OpenJDK 21 is still unavailable after download. Switch to Browser JS VM or check relay logs.');
+      }
+    }
+
     const cfg = buildWorkerConfig();
-    const copy = state.jarBytes.slice();
-    const res = await workerClient.call('loadAndRun', {
-      bytes: copy,
-      fileName: state.jarFileName,
-      config: cfg,
-    }, [copy.buffer]);
+    let res;
+
+    if (targetEngine === 'local-java') {
+      // Release Browser JS VM service bridge so Local Java tap proxy owns the port cleanly
+      relayClient.setService(null);
+      workerClient.terminate();
+
+      setStatus('loading', `Starting ${state.jarFileName} on Local OpenJDK 21…`);
+      $('operation-message').textContent = `Starting ${state.jarFileName} on Local OpenJDK 21…`;
+      $('operation-progress').value = 0.2;
+
+      const savedBps = debuggerController.storedFor(state.jarFileName);
+      const wantDebug = savedBps.length > 0 || debuggerController.attached;
+
+      // Load JAR into Web Worker strictly for Code Browser decompilation/search/bytecode inspection
+      const inspectPromise = loadJarIntoWorkerForInspection(state.jarBytes, state.jarFileName)
+        .catch((err) => { pushTrace({ at: Date.now(), message: `Code inspection preload warning: ${err?.message || err}` }); return null; });
+
+      res = await relayClient.startLocalJavaJar({
+        bytes: state.jarBytes,
+        fileName: state.jarFileName,
+        config: cfg,
+        debugAttach: wantDebug,
+        breakpoints: savedBps,
+      });
+
+      const inspectSummary = await inspectPromise;
+      state.activeEngine = 'local-java';
+      state.javaVersion = res.javaVersion || state.localJava?.version || '21';
+      state.localServiceUrl = res.serviceUrl || `http://127.0.0.1:${res.port || 8080}`;
+      state.jarSummary = res.jarSummary || inspectSummary?.jarSummary || { fileName: state.jarFileName, sizeBytes: state.jarBytes.length, totalClasses: 0, appClassesCount: 0 };
+      state.appName = res.appName || state.jarFileName.replace(/\.jar$/i, '');
+      state.port = res.port || 8080;
+      state.profiles = res.profiles || [];
+      state.properties = res.properties || {};
+      state.routes = res.routes || [];
+      state.beans = res.beans || [];
+      state.memory = res.memory || null;
+      if (res.mockStats) updateClassMockHits(res.mockStats);
+
+      await debuggerController.onJarStarted(state.jarFileName, {
+        engine: 'local-java',
+        alreadyAttached: wantDebug,
+      });
+    } else {
+      relayClient.stopLocalJava();
+      setStatus('loading', `Starting ${state.jarFileName} in Browser Web Worker…`);
+      $('operation-message').textContent = `Starting ${state.jarFileName} in Browser Web Worker…`;
+      $('operation-progress').value = 0.15;
+
+      const copy = state.jarBytes.slice();
+      res = await workerClient.call('loadAndRun', {
+        bytes: copy,
+        fileName: state.jarFileName,
+        config: cfg,
+      }, [copy.buffer]);
+
+      state.activeEngine = 'browser-js';
+      state.javaVersion = null;
+      state.localServiceUrl = null;
+      state.jarSummary = res.jarSummary;
+      state.appName = res.appName;
+      state.port = res.port;
+      state.profiles = res.profiles || [];
+      state.properties = res.properties || {};
+      state.routes = res.routes || [];
+      state.beans = res.beans || [];
+      state.memory = res.memory;
+      state.stubbedApis = res.stubbedApis || [];
+      if (res.classMocks) updateClassMockHits(res.classMocks);
+
+      await debuggerController.onJarStarted(state.jarFileName, {
+        engine: 'browser-js',
+        alreadyAttached: false,
+      });
+
+      // Notify local relay to bind the real HTTP port on the machine for Browser JS VM
+      relayClient.setService({
+        appName: state.appName,
+        port: state.port,
+        routes: state.routes,
+      });
+    }
 
     state.loading = false;
     state.running = true;
-    state.jarSummary = res.jarSummary;
-    state.appName = res.appName;
-    state.port = res.port;
-    state.profiles = res.profiles || [];
-    state.properties = res.properties || {};
-    state.routes = res.routes || [];
-    state.beans = res.beans || [];
-    state.memory = res.memory;
-    state.stubbedApis = res.stubbedApis || [];
 
     $('operation-panel').hidden = true;
     $('empty-preview').hidden = true;
@@ -188,47 +579,73 @@ async function startCurrentJar() {
     $('preview-name').textContent = `${state.appName} (${state.jarFileName})`;
     $('runtime-badge').className = 'runtime-badge running';
     $('runtime-badge').innerHTML = `<span></span> Running · :${state.port}`;
-    setStatus('ok', `${state.appName} running on virtual port :${state.port} (booted in ${res.bootMs}ms)`);
+
+    renderEngineLabel();
+    const bootLabel = res.bootMs !== undefined ? ` (booted in ${res.bootMs}ms)` : '';
+    const engineSummary = state.activeEngine === 'local-java'
+      ? `Local OpenJDK ${state.javaVersion || '21'} at ${state.localServiceUrl}`
+      : `Browser Web Worker on virtual port :${state.port}`;
+    setStatus('ok', `${state.appName} running on ${engineSummary}${bootLabel}`);
 
     renderMemory();
     renderEndpoints();
     renderBeans();
     renderControlsSummary();
-    refreshCodeList();
-
-    // Notify local relay to bind the real HTTP port on the machine!
-    relayClient.setService({
-      appName: state.appName,
-      port: state.port,
-      routes: state.routes,
-    });
     renderRelayStatus();
 
-    // Select first GET route automatically in the tester
+    const totalClasses = state.jarSummary?.appClassesCount ?? state.jarSummary?.totalClasses;
+    $('dock-count-code').textContent = totalClasses ? String(totalClasses) : 'ready';
+
+    await codeBrowser.attach({ fileName: state.jarFileName });
+    populateBeanClassDatalist();
+
     const firstGet = state.routes.find((r) => r.httpMethod === 'GET' && !r.uri.includes('{')) || state.routes[0];
     if (firstGet) selectEndpoint(firstGet, false);
   } catch (err) {
     state.loading = false;
     state.running = false;
+    state.activeEngine = null;
     $('operation-panel').hidden = true;
     relayClient.setService(null);
+    relayClient.stopLocalJava();
+    debuggerController.onJarStopped();
+    renderEngineLabel();
     showError(err);
   }
 }
 
 function stopService() {
   workerClient.terminate();
+  relayClient.stopLocalJava();
+  relayClient.setService(null);
+  debuggerController.onJarStopped();
+  codeBrowser.reset();
   state.running = false;
   state.loading = false;
-  relayClient.setService(null);
+  state.activeEngine = null;
+  state.localServiceUrl = null;
+  state.javaVersion = null;
   $('workbench').hidden = true;
   $('empty-preview').hidden = false;
   $('btn-stop').disabled = true;
   $('runtime-badge').className = 'runtime-badge';
   $('runtime-badge').innerHTML = '<span></span> Inactive';
   $('preview-name').textContent = 'Micronaut Service Workbench';
+  $('dock-count-code').textContent = '—';
+  renderEngineLabel();
   setStatus('idle', 'Service stopped');
   renderRelayStatus();
+}
+
+function renderEngineLabel() {
+  const el = $('execution-engine');
+  if (state.activeEngine === 'local-java') {
+    el.textContent = `Local OpenJDK ${state.javaVersion || '21'} · JDWP`;
+    el.classList.add('is-local-java');
+  } else {
+    el.textContent = 'JVM Bytecode VM · Web Worker';
+    el.classList.remove('is-local-java');
+  }
 }
 
 function buildWorkerConfig() {
@@ -240,23 +657,72 @@ function buildWorkerConfig() {
 
 function pushConfigToWorker() {
   if (!state.running) return;
+  if (state.activeEngine === 'local-java') {
+    relayClient.updateLocalJavaMocks(
+      state.config.debugging.classMocks || [],
+      state.config.debugging.methodOverrides || []
+    );
+    relayClient.updateLocalJavaNetwork(state.config.network || {});
+    return;
+  }
+  if (typeof workerClient.updateClassMocks === 'function') {
+    workerClient.updateClassMocks(state.config.debugging.classMocks || []).catch(() => {});
+  }
+  if (typeof workerClient.updateMethodOverrides === 'function') {
+    workerClient.updateMethodOverrides(state.config.debugging.methodOverrides || []).catch(() => {});
+  }
   workerClient.call('updateConfig', buildWorkerConfig()).catch(() => {});
+}
+
+// ---- Autocomplete Datalist for Class Mocks ----
+
+async function populateBeanClassDatalist() {
+  const names = new Set();
+  for (const b of state.beans || []) {
+    if (b.className) names.add(b.className);
+    for (const iface of b.interfaces || []) names.add(toDotted(iface));
+  }
+  try {
+    let classes = [];
+    if (typeof workerClient.codeService === 'function') {
+      const search = await workerClient.codeService('search', { query: '', kinds: ['class'], limit: 300, includeLibraries: false });
+      classes = (search?.results || []).map((r) => r.name || toDotted(r.descriptor));
+      if (!classes.length) {
+        const walkPkg = async (pkg, depth = 0) => {
+          if (depth > 8 || classes.length >= 300) return;
+          const node = await workerClient.codeService('class-tree', { package: pkg, includeLibraries: false });
+          for (const c of node?.classes || []) classes.push(c.className || toDotted(c.descriptor || c.name));
+          for (const p of node?.packages || []) await walkPkg(p.path, depth + 1);
+        };
+        await walkPkg('');
+      }
+    }
+    if (!classes.length && typeof workerClient.call === 'function') {
+      const listed = await workerClient.call('listCode', { includeLibraries: false });
+      classes = (listed?.classes || []).map((c) => c.replaceAll('/', '.'));
+    }
+    state.discoveredClasses = classes;
+    for (const c of classes) if (c) names.add(c);
+  } catch { /* optional */ }
+
+  const dl = $('bean-classes-datalist');
+  dl.innerHTML = [...names].sort().map((n) => `<option value="${esc(n)}"></option>`).join('');
 }
 
 // ---- HTTP Tester ----
 
 function samplePathForRoute(route) {
-  let uri = route.uri;
+  let uri = route.uri || '/';
+  const params = Array.isArray(route.params) ? route.params : [];
   uri = uri.replace(/\{\+?([^:}]+)(?::[^}]+)?\}/g, (_m, name) => {
-    const p = route.params.find((x) => x.name === name);
+    const p = params.find((x) => x.name === name);
     if (name === 'op') return 'add';
     if (name === 'limit') return '50';
     if (name === 'name') return 'Micronaut';
     if (p && (p.type === 'J' || p.type === 'I' || p.type === 'Ljava/lang/Long;' || p.type === 'Ljava/lang/Integer;')) return '1';
     return '1';
   });
-  // Append sample query params for required query parameters
-  const reqQueries = route.params.filter((p) => p.source === 'query' && !p.type.startsWith('Ljava/util/Optional;') && p.defaultValue === null);
+  const reqQueries = params.filter((p) => p.source === 'query' && !String(p.type || '').startsWith('Ljava/util/Optional;') && p.defaultValue === null);
   if (reqQueries.length) {
     const qs = reqQueries.map((q) => `${encodeURIComponent(q.name)}=${q.name === 'a' ? '10' : q.name === 'b' ? '3' : 'test'}`).join('&');
     uri += `?${qs}`;
@@ -265,25 +731,26 @@ function samplePathForRoute(route) {
 }
 
 function sampleBodyForRoute(route) {
-  const bodyParam = route.params.find((p) => p.source === 'body');
+  const params = Array.isArray(route.params) ? route.params : [];
+  const bodyParam = params.find((p) => p.source === 'body');
   if (!bodyParam) return '';
-  if (bodyParam.type.includes('CreateTaskRequest')) {
+  if (String(bodyParam.type || '').includes('CreateTaskRequest')) {
     return JSON.stringify({ title: 'Run real Micronaut JAR from browser', priority: 'high' }, null, 2);
   }
-  if (bodyParam.type.includes('UpdateTaskRequest')) {
+  if (String(bodyParam.type || '').includes('UpdateTaskRequest')) {
     return JSON.stringify({ title: 'Updated task title', done: true, priority: 'medium' }, null, 2);
   }
-  if (bodyParam.type.includes('StatsInput')) {
+  if (String(bodyParam.type || '').includes('StatsInput')) {
     return JSON.stringify({ values: [10, 20, 30, 42.5] }, null, 2);
   }
   return JSON.stringify({}, null, 2);
 }
 
 function selectEndpoint(route, autoFocus = true) {
-  $('tester-method').value = route.httpMethod;
+  $('tester-method').value = route.httpMethod || 'GET';
   $('tester-path').value = samplePathForRoute(route);
   $('tester-body').value = sampleBodyForRoute(route);
-  $('tester-route-label').textContent = `${route.controller}.${route.methodName}()`;
+  $('tester-route-label').textContent = route.controller ? `${route.controller}.${route.methodName || ''}()` : route.uri;
   for (const el of document.querySelectorAll('.ep-row')) {
     el.classList.toggle('is-active', el.dataset.key === `${route.httpMethod} ${route.uri}`);
   }
@@ -315,13 +782,23 @@ async function sendTesterRequest(e) {
 
   $('tester-send').disabled = true;
   try {
-    const res = await workerClient.call('handleRequest', { method, path, query, headers, bodyText, source: 'ui' });
+    let res;
+    if (state.activeEngine === 'local-java') {
+      res = await relayClient.sendLocalJavaRequest({ method, path, query, headers, bodyText });
+    } else {
+      res = await workerClient.call('handleRequest', { method, path, query, headers, bodyText, source: 'ui' });
+    }
     state.lastResponse = res;
     if (res.memory) { state.memory = res.memory; renderMemory(); }
     if (res.stubbedApis) state.stubbedApis = res.stubbedApis;
     if (res.methodOverrides) updateOverrideHits(res.methodOverrides);
+    if (res.classMocks) updateClassMockHits(res.classMocks);
     renderTesterResponse();
   } catch (err) {
+    if (err?.code === 'debugger-paused') {
+      setStatus('idle', 'Execution is paused in the debugger — resume (F8) to continue.');
+      return;
+    }
     state.lastError = err;
     showError(err);
   } finally {
@@ -342,14 +819,15 @@ function renderTesterResponse() {
     $('res-output').textContent = lines.length ? lines.join('\n') : '(no response headers)';
   } else {
     let txt = r.bodyText ?? '';
-    if (txt && (r.contentType || '').includes('json')) {
+    const ct = r.contentType || r.headers?.['content-type'] || r.headers?.['Content-Type'] || '';
+    if (txt && ct.includes('json')) {
       try { txt = JSON.stringify(JSON.parse(txt), null, 2); } catch { /* keep raw */ }
     }
     $('res-output').textContent = txt || '(empty body)';
   }
 }
 
-// ---- Rendering helpers ----
+// ---- Rendering Helpers ----
 
 function setStatus(kind, text) {
   const dot = $('status-dot');
@@ -362,7 +840,13 @@ function renderMemory() {
   const el = $('memory-meter');
   if (!m) { el.hidden = true; return; }
   el.hidden = false;
-  el.textContent = `Heap: ${m.heapObjects.toLocaleString()} / ${m.maxHeapObjects.toLocaleString()} objs (~${formatBytes(m.estimatedHeapBytes)}) · ${m.loadedClasses} classes`;
+  if (typeof m.usedHeapBytes === 'number' && typeof m.maxHeapBytes === 'number') {
+    el.textContent = `JVM Heap: ${formatBytes(m.usedHeapBytes)} / ${formatBytes(m.maxHeapBytes)}${m.loadedClasses ? ` · ${m.loadedClasses} classes` : ''}`;
+  } else if (typeof m.heapObjects === 'number') {
+    el.textContent = `Heap: ${m.heapObjects.toLocaleString()} / ${(m.maxHeapObjects || 0).toLocaleString()} objs (~${formatBytes(m.estimatedHeapBytes || 0)}) · ${m.loadedClasses || 0} classes`;
+  } else {
+    el.hidden = true;
+  }
 }
 
 function renderEndpoints() {
@@ -374,7 +858,8 @@ function renderEndpoints() {
     btn.type = 'button';
     btn.className = 'ep-row';
     btn.dataset.key = `${r.httpMethod} ${r.uri}`;
-    btn.innerHTML = `<span class="method-pill m-${r.httpMethod}">${r.httpMethod}</span><div style="min-width:0;flex:1"><div class="ep-uri">${esc(r.uri)}</div><span class="ep-meta">${esc(r.controller.split('.').pop())}.${esc(r.methodName)}()</span></div>`;
+    const shortCtrl = r.controller ? r.controller.split('.').pop() : '';
+    btn.innerHTML = `<span class="method-pill m-${esc(r.httpMethod)}">${esc(r.httpMethod)}</span><div style="min-width:0;flex:1"><div class="ep-uri">${esc(r.uri)}</div><span class="ep-meta">${esc(shortCtrl)}${r.methodName ? `.${esc(r.methodName)}()` : ''}</span></div>`;
     btn.addEventListener('click', () => selectEndpoint(r));
     list.appendChild(btn);
   }
@@ -382,9 +867,29 @@ function renderEndpoints() {
 
 function renderBeans() {
   $('dock-count-beans').textContent = String(state.beans.length);
-  $('beans-rows').innerHTML = state.beans.map((b) =>
-    `<tr><td>${esc(b.className)}</td><td>${esc(b.annotations.join(' '))}</td></tr>`
-  ).join('') || '<tr><td colspan="2" class="cp-note">No beans discovered.</td></tr>';
+  const tbody = $('beans-rows');
+  tbody.innerHTML = '';
+  if (!state.beans.length) {
+    tbody.innerHTML = '<tr><td colspan="3" class="cp-note">No beans discovered.</td></tr>';
+  } else {
+    for (const b of state.beans) {
+      const tr = document.createElement('tr');
+      const anns = Array.isArray(b.annotations) ? b.annotations.join(' ') : '';
+      const existingIdx = state.config.debugging.classMocks.findIndex((cm) => cm.className === b.className);
+      const mockLabel = existingIdx >= 0 ? 'Edit mock' : 'Mock bean';
+      tr.innerHTML = `<td>${esc(b.className)}</td><td>${esc(anns)}</td><td style="white-space:nowrap"><button type="button" class="cp-button sm" data-act="mock-bean">${mockLabel}</button> <button type="button" class="cp-button sm" data-act="view-code">Code</button></td>`;
+      tr.querySelector('[data-act="mock-bean"]').addEventListener('click', () => {
+        const idx = state.config.debugging.classMocks.findIndex((cm) => cm.className === b.className);
+        if (idx >= 0) openClassMockModal(idx);
+        else openClassMockModal(-1, { className: b.className });
+      });
+      tr.querySelector('[data-act="view-code"]').addEventListener('click', () => {
+        openDock('code', true);
+        codeBrowserApi.open(b.className).catch(() => {});
+      });
+      tbody.appendChild(tr);
+    }
+  }
 
   const propEntries = Object.entries(state.properties || {});
   $('props-rows').innerHTML = propEntries.map(([k, v]) =>
@@ -403,6 +908,24 @@ function renderRelayStatus() {
 
   dashLink.hidden = !r.connected;
   dashLink.href = `${r.relayOrigin}/`;
+
+  if (state.running && state.activeEngine === 'local-java') {
+    const svcUrl = state.localServiceUrl || `http://127.0.0.1:${state.port}`;
+    const firstGet = state.routes.find((rt) => rt.httpMethod === 'GET' && !rt.uri.includes('{'));
+    const samplePath = firstGet ? firstGet.uri : '/health';
+    const fullUrl = `${svcUrl}${samplePath}`;
+    sum.textContent = `JDK :${state.port}`;
+    note.innerHTML = `Connected to <code>${esc(r.relayOrigin)}</code> (v${esc(r.version)}). Local OpenJDK ${esc(state.javaVersion || '21')} running at <code>${esc(svcUrl)}</code>.`;
+    chip.hidden = false;
+    chip.textContent = `Local Java · ${svcUrl.replace(/^http:\/\//, '')}`;
+    chip.href = fullUrl;
+    banner.classList.add('is-exposed');
+    $('exposure-title').textContent = `Local OpenJDK ${state.javaVersion || '21'} running at ${svcUrl}`;
+    $('exposure-detail').innerHTML = `<code>curl -i ${esc(fullUrl)}</code> · real Micronaut JVM process with JDWP debugger &amp; DI class mocking agent.`;
+    openBtn.hidden = false;
+    openBtn.href = fullUrl;
+    return;
+  }
 
   if (r.replaced) {
     sum.textContent = 'replaced';
@@ -424,7 +947,7 @@ function renderRelayStatus() {
     chip.href = fullUrl;
     banner.classList.add('is-exposed');
     $('exposure-title').textContent = `Exposed on this machine at ${r.serviceUrl}`;
-    $('exposure-detail').innerHTML = `<code>curl -i ${esc(fullUrl)}</code> · calls hit the Micronaut JAR running in this browser tab!`;
+    $('exposure-detail').innerHTML = `<code>curl -i ${esc(fullUrl)}</code> · calls hit the Micronaut JAR running in this browser Web Worker.`;
     openBtn.hidden = false;
     openBtn.href = fullUrl;
   } else if (r.connected) {
@@ -437,11 +960,11 @@ function renderRelayStatus() {
     openBtn.hidden = true;
   } else {
     sum.textContent = 'offline';
-    note.innerHTML = `Relay not found at <code>${esc(r.relayOrigin)}</code>. Run <code>npm run relay</code> (or <code>make start</code>) in the repo to expose the Micronaut service on <code>127.0.0.1</code>.`;
+    note.innerHTML = `Relay not found at <code>${esc(r.relayOrigin)}</code>. Run <code>npm run relay</code> (or <code>make start</code>) to expose services on <code>127.0.0.1</code> and enable Local OpenJDK 21.`;
     chip.hidden = true;
     banner.classList.remove('is-exposed');
     $('exposure-title').textContent = `Running inside Web Worker (virtual port :${state.port})`;
-    $('exposure-detail').innerHTML = '<span>Start <code>npm run relay</code> to expose <code>http://127.0.0.1:' + state.port + '</code> directly on your machine.</span>';
+    $('exposure-detail').innerHTML = '<span>Start <code>npm run relay</code> to expose <code>http://127.0.0.1:' + state.port + '</code> directly on your machine or run on Local Java.</span>';
     openBtn.hidden = true;
   }
 }
@@ -464,7 +987,7 @@ function renderLogs() {
     return (l.logger || '').toLowerCase().includes(filter) || (l.message || '').toLowerCase().includes(filter);
   });
   container.innerHTML = filtered.map((l) =>
-    `<div class="log-row"><span>${new Date(l.at).toISOString().slice(11, 23)}</span><span class="lvl lvl-${l.level}">${l.level}</span><span class="logger" title="${esc(l.logger)}">${esc(l.logger)}</span><span>${esc(l.message)}</span></div>`
+    `<div class="log-row"><span>${new Date(l.at || Date.now()).toISOString().slice(11, 23)}</span><span class="lvl lvl-${esc(l.level || 'I')}">${esc(l.level || 'I')}</span><span class="logger" title="${esc(l.logger || '')}">${esc(l.logger || '')}</span><span>${esc(l.message || '')}</span></div>`
   ).join('') || '<p class="cp-note">No matching log lines.</p>';
   if ($('log-autoscroll').checked) container.scrollTop = container.scrollHeight;
 }
@@ -486,9 +1009,9 @@ function renderNetwork() {
     const tr = document.createElement('tr');
     const dirTag = e.direction === 'inbound' ? '<span class="dir-pill in">IN</span>' : '<span class="dir-pill out">OUT</span>';
     const actions = e.direction === 'outbound'
-      ? `<button type="button" class="cp-button" data-act="mock">Mock</button> <button type="button" class="cp-button" data-act="block">Block</button>`
-      : `<button type="button" class="cp-button" data-act="replay">Load</button>`;
-    tr.innerHTML = `<td>${new Date(e.at).toISOString().slice(11, 19)}</td><td>${dirTag}</td><td>${esc(e.method)}</td><td title="${esc(e.url)}">${esc(e.direction === 'inbound' ? e.path : e.url)}</td><td>${e.status || '—'}</td><td>${esc(e.outcome || '')}</td><td>${e.durationMs ?? '-'}</td><td>${actions}</td>`;
+      ? `<button type="button" class="cp-button sm" data-act="mock">Mock</button> <button type="button" class="cp-button sm" data-act="block">Block</button>`
+      : `<button type="button" class="cp-button sm" data-act="replay">Load</button>`;
+    tr.innerHTML = `<td>${new Date(e.at || Date.now()).toISOString().slice(11, 19)}</td><td>${dirTag}</td><td>${esc(e.method)}</td><td title="${esc(e.url || '')}">${esc(e.direction === 'inbound' ? (e.path || e.url) : (e.url || e.path))}</td><td>${e.status || '—'}</td><td>${esc(e.outcome || '')}</td><td>${e.durationMs ?? '-'}</td><td>${actions}</td>`;
     tr.querySelector('[data-act="mock"]')?.addEventListener('click', () => openRuleModal('mock', { method: e.method, url: e.url, status: 200, body: '{"mocked":true}' }));
     tr.querySelector('[data-act="block"]')?.addEventListener('click', () => {
       state.config.network.blocked.push({ kind: 'endpoint', method: e.method, url: e.url, enabled: true, hits: 0 });
@@ -496,55 +1019,10 @@ function renderNetwork() {
     });
     tr.querySelector('[data-act="replay"]')?.addEventListener('click', () => {
       $('tester-method').value = e.method;
-      $('tester-path').value = e.path;
+      $('tester-path').value = e.path || '/';
       $('tester-body').value = e.requestBody || '';
     });
     tbody.appendChild(tr);
-  }
-}
-
-// ---- Code Browser ----
-
-async function refreshCodeList() {
-  if (!state.jarBytes) return;
-  try {
-    const includeLibraries = $('code-show-libs').checked;
-    const res = await workerClient.call('listCode', { includeLibraries });
-    state.codeEntries = res;
-    $('dock-count-code').textContent = String(res.classes.length);
-    $('code-stats').textContent = `${res.classes.length} shown (${res.totalClasses} total classes in JAR)`;
-    renderCodeTree();
-  } catch { /* ignore */ }
-}
-
-function renderCodeTree() {
-  const tree = $('code-tree');
-  tree.innerHTML = '';
-  if (!state.codeEntries) return;
-  const filter = $('code-filter').value.trim().toLowerCase();
-  const items = [
-    ...state.codeEntries.resources.map((name) => ({ kind: 'resource', name, label: name })),
-    ...state.codeEntries.classes.map((name) => ({ kind: 'class', name, label: `${name.replace(/\//g, '.')}.class` })),
-  ].filter((x) => !filter || x.label.toLowerCase().includes(filter));
-
-  for (const item of items.slice(0, 400)) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'code-entry' + (state.activeCodeItem === item.name ? ' is-active' : '');
-    btn.textContent = item.label;
-    btn.title = item.label;
-    btn.addEventListener('click', async () => {
-      state.activeCodeItem = item.name;
-      renderCodeTree();
-      $('code-view').textContent = 'Disassembling…';
-      try {
-        const res = await workerClient.call('inspectCode', { kind: item.kind, name: item.name });
-        $('code-view').textContent = res.text;
-      } catch (err) {
-        $('code-view').textContent = `Error: ${err.message}`;
-      }
-    });
-    tree.appendChild(btn);
   }
 }
 
@@ -587,28 +1065,39 @@ function syncInputsFromConfig() {
   $('net-allow-all').checked = c.network.allowAllHosts;
   $('net-allowed-hosts').value = c.network.allowedHosts;
 
+  $('exec-engine').value = c.execution.engine || 'auto';
   $('exec-tolerant').value = c.execution.tolerantMode;
   $('exec-budget').value = c.execution.maxInstructions;
   $('exec-heap').value = c.execution.maxHeapObjects;
 
   renderRuleLists();
   renderControlsSummary();
+  renderLocalJavaStatus();
 }
 
 function renderControlsSummary() {
   const c = state.config;
   const portLabel = c.service.portOverride ? `:${c.service.portOverride}` : (state.running ? `:${state.port}` : 'port auto');
   $('cp-sum-service').textContent = portLabel;
-  const activeNet = c.network.mocks.filter((x) => x.enabled !== false).length + c.network.blocked.filter((x) => x.enabled !== false).length + c.network.redirects.filter((x) => x.enabled !== false).length;
+  const activeNet = c.network.mocks.filter((x) => x.enabled !== false).length
+    + c.network.blocked.filter((x) => x.enabled !== false).length
+    + c.network.redirects.filter((x) => x.enabled !== false).length;
   $('cp-sum-network').textContent = c.network.connectivity === 'offline' ? 'offline' : (activeNet ? `${activeNet} rules` : 'online');
-  $('cp-sum-exec').textContent = c.execution.tolerantMode === 'off' ? 'strict' : `tolerant:${c.execution.tolerantMode}`;
+
+  const engShort = c.execution.engine === 'local-java' ? 'local-java'
+    : c.execution.engine === 'browser-js' ? 'browser-js'
+    : 'auto';
+  $('cp-sum-exec').textContent = c.execution.tolerantMode === 'off' ? engShort : `${engShort} · ${c.execution.tolerantMode}`;
+
+  const cmCount = c.debugging.classMocks.filter((x) => x.enabled !== false).length;
   const ovCount = c.debugging.methodOverrides.filter((x) => x.enabled !== false).length;
-  $('cp-sum-debug').textContent = `${ovCount} overrides`;
-  $('controls-summary').textContent = `${portLabel} · ${c.execution.tolerantMode === 'off' ? 'strict' : c.execution.tolerantMode}`;
+  const totalMods = cmCount + ovCount;
+  $('cp-sum-debug').textContent = totalMods ? `${cmCount} mocks · ${ovCount} ov` : '0 active';
+  $('controls-summary').textContent = `${portLabel} · ${engShort}`;
 
   const modChip = $('app-modified-chip');
-  modChip.hidden = ovCount === 0;
-  modChip.textContent = `App modified · ${ovCount}`;
+  modChip.hidden = totalMods === 0;
+  modChip.textContent = `App modified · ${totalMods}`;
 }
 
 function renderRuleLists() {
@@ -632,10 +1121,39 @@ function renderRuleLists() {
       ul.appendChild(li);
     });
   };
+
   renderList('hm-list', 'hm-summary', state.config.network.redirects, (r) => `${r.source} → ${r.destination}`);
   renderList('em-list', 'em-summary', state.config.network.mocks, (m) => `${m.method || '*'} ${m.url} → ${m.status || 200}${m.mode === 'json-patch' ? ' (patch)' : ''}`);
   renderList('bc-list', 'bc-summary', state.config.network.blocked, (b) => b.kind === 'host' ? `HOST ${b.host}` : `${b.method || '*'} ${b.url}`);
   renderList('ov-list', 'ov-summary', state.config.debugging.methodOverrides, (o) => `${o.target} → ${o.throwClass ? `throw ${o.throwClass}` : JSON.stringify(o.value)}`);
+
+  // Class Mocks (DI injection) list with mode pill, method summary, hits, Edit & Delete
+  const cmList = state.config.debugging.classMocks;
+  const activeCm = cmList.filter((x) => x.enabled !== false).length;
+  $('cm-summary').textContent = `${activeCm} active`;
+  const ul = $('cm-list');
+  ul.innerHTML = '';
+  cmList.forEach((cm, idx) => {
+    const mode = ['stub', 'spy', 'source'].includes(cm.mode) ? cm.mode : 'stub';
+    const shortName = String(cm.className || '').split('.').pop() || cm.className;
+    const summary = mode === 'source'
+      ? 'custom Java source'
+      : `${(cm.methods || []).length} method rule${(cm.methods || []).length === 1 ? '' : 's'}`;
+    const li = document.createElement('li');
+    li.className = 'rule-item';
+    li.innerHTML = `<input type="checkbox" ${cm.enabled !== false ? 'checked' : ''} aria-label="Toggle class mock"><span class="mode-pill mode-${mode}">${mode}</span><div class="rule-item-main" title="${esc(cm.className)} (${mode})">${esc(shortName)}<span class="rule-item-sub">${esc(summary)}</span></div><span class="rule-item-hits" title="Hits">${cm.hits || 0}</span><button type="button" data-act="edit" title="Edit class mock">Edit</button><button type="button" data-act="del" aria-label="Remove">×</button>`;
+    li.querySelector('input').addEventListener('change', (ev) => {
+      cm.enabled = ev.target.checked;
+      onConfigMutated();
+    });
+    li.querySelector('[data-act="edit"]').addEventListener('click', () => openClassMockModal(idx));
+    li.querySelector('[data-act="del"]').addEventListener('click', () => {
+      cmList.splice(idx, 1);
+      onConfigMutated();
+      renderBeans();
+    });
+    ul.appendChild(li);
+  });
 }
 
 function onConfigMutated() {
@@ -649,11 +1167,184 @@ function onConfigMutated() {
   });
 }
 
-// ---- Rule Modal ----
+// ---- Class Mock (DI Injection) Modal ----
+
+function defaultJavaMockTemplate(fqcn) {
+  const clean = String(fqcn || 'com.example.MyService').trim();
+  const dot = clean.lastIndexOf('.');
+  const pkg = dot > 0 ? clean.slice(0, dot) : '';
+  const cls = dot > 0 ? clean.slice(dot + 1) : clean;
+  const mockCls = `${cls}LabMock`;
+  return `${pkg ? `package ${pkg};\n\n` : ''}// Compiled in-process via OpenJDK 21 and injected in place of ${clean}\npublic class ${mockCls} extends ${cls} {\n    // Override methods here or implement the target interface\n}\n`;
+}
+
+function openClassMockModal(editIndex = -1, preset = {}) {
+  const modal = $('rule-modal');
+  const card = $('rule-modal-card');
+  const form = $('rule-modal-form');
+  card.classList.add('is-wide');
+
+  const existing = editIndex >= 0 ? state.config.debugging.classMocks[editIndex] : null;
+  const initClassName = existing?.className ?? preset.className ?? '';
+  const initMode = existing?.mode ?? preset.mode ?? 'stub';
+  const initMethods = Array.isArray(existing?.methods) && existing.methods.length
+    ? existing.methods.map((m) => ({ ...m }))
+    : [{ name: '*', descriptor: '', returnJson: '{}', throwClass: '', throwMessage: '' }];
+  const initSource = existing?.javaSource ?? preset.javaSource ?? '';
+
+  $('rule-modal-title').textContent = existing ? 'Edit class mock (DI injection)' : 'Add class mock (DI injection)';
+
+  form.innerHTML = `<div class="modal-grid">
+    <div class="modal-field modal-wide">
+      <label for="cm-class-name">Target class or interface FQCN</label>
+      <input id="cm-class-name" name="className" list="bean-classes-datalist" required spellcheck="false" placeholder="pkg.service.MyBean" value="${esc(initClassName)}">
+    </div>
+    <div class="modal-field modal-wide">
+      <label for="cm-mode">Mock mode</label>
+      <select id="cm-mode" name="mode">
+        <option value="stub">Stub — replace bean (skips real constructor &amp; broken dependencies)</option>
+        <option value="spy">Spy — wrap real bean (intercept configured methods, delegate the rest)</option>
+        <option value="source">Custom Java Source — compile &amp; inject via Local Java (OpenJDK 21)</option>
+      </select>
+    </div>
+    <div id="cm-methods-section" class="modal-field modal-wide">
+      <div class="cm-methods-box">
+        <div class="cm-methods-head">
+          <span>Method stubs</span>
+          <button id="cm-add-method-row" type="button" class="cp-button sm">+ Add method rule</button>
+        </div>
+        <div id="cm-method-rows" style="display:flex;flex-direction:column;gap:6px"></div>
+        <p class="cp-note" style="margin:0">Use method name or <code>*</code> for fallback. Return JSON is deserialized into the method's Java return type (primitives, Strings, Lists, Maps, records/POJOs).</p>
+      </div>
+    </div>
+    <div id="cm-source-section" class="modal-field modal-wide" hidden>
+      <label for="cm-java-source">Java source code (compiled in-process on Local Java)</label>
+      <textarea id="cm-java-source" name="javaSource" rows="10" spellcheck="false"></textarea>
+      <p class="cp-note">Note: Custom Java Source compilation requires the Local Java (OpenJDK 21) engine. In Browser JS VM mode it reports an explicit requirement rather than faking execution.</p>
+    </div>
+  </div>
+  <div class="modal-actions">
+    <button type="button" class="cp-button" data-cancel>Cancel</button>
+    <button type="submit" class="cp-button primary">${existing ? 'Save changes' : 'Save class mock'}</button>
+  </div>`;
+
+  const modeEl = form.querySelector('#cm-mode');
+  const classEl = form.querySelector('#cm-class-name');
+  const methodsSec = form.querySelector('#cm-methods-section');
+  const sourceSec = form.querySelector('#cm-source-section');
+  const sourceArea = form.querySelector('#cm-java-source');
+  const rowsHost = form.querySelector('#cm-method-rows');
+
+  modeEl.value = initMode;
+  sourceArea.value = initSource;
+
+  const syncModeVisibility = () => {
+    const isSource = modeEl.value === 'source';
+    methodsSec.hidden = isSource;
+    sourceSec.hidden = !isSource;
+    if (isSource && !sourceArea.value.trim()) {
+      sourceArea.value = defaultJavaMockTemplate(classEl.value);
+    }
+  };
+  modeEl.addEventListener('change', syncModeVisibility);
+  syncModeVisibility();
+
+  function addMethodRow(m = {}) {
+    const isThrow = Boolean(m.throwClass);
+    const row = document.createElement('div');
+    row.className = 'cm-method-row';
+    row.innerHTML = `
+      <input type="text" data-f="name" placeholder="methodName or *" value="${esc(m.name || '')}" spellcheck="false" required>
+      <input type="text" data-f="descriptor" placeholder="descriptor (optional)" value="${esc(m.descriptor || '')}" spellcheck="false">
+      <div style="display:flex;gap:4px">
+        <select data-f="action" aria-label="Rule action" style="flex:1">
+          <option value="return">Return JSON</option>
+          <option value="throw">Throw</option>
+        </select>
+        <button type="button" class="cp-button sm cm-method-del" title="Remove method rule">×</button>
+      </div>
+      <div class="cm-method-row-val ${isThrow ? '' : 'is-single'}">
+        <input type="text" data-f="returnJson" placeholder='Return JSON value (e.g. "ok", 42, true, {"id":1})' value="${esc(m.returnJson ?? '')}" spellcheck="false" ${isThrow ? 'hidden' : ''}>
+        <input type="text" data-f="throwClass" placeholder="Exception class (e.g. java.lang.IllegalStateException)" value="${esc(m.throwClass || '')}" spellcheck="false" ${isThrow ? '' : 'hidden'}>
+        <input type="text" data-f="throwMessage" placeholder="Exception message (optional)" value="${esc(m.throwMessage || '')}" spellcheck="false" ${isThrow ? '' : 'hidden'}>
+      </div>`;
+
+    const actionSel = row.querySelector('[data-f="action"]');
+    const valWrap = row.querySelector('.cm-method-row-val');
+    const retIn = row.querySelector('[data-f="returnJson"]');
+    const thrCls = row.querySelector('[data-f="throwClass"]');
+    const thrMsg = row.querySelector('[data-f="throwMessage"]');
+    actionSel.value = isThrow ? 'throw' : 'return';
+
+    actionSel.addEventListener('change', () => {
+      const thr = actionSel.value === 'throw';
+      retIn.hidden = thr;
+      thrCls.hidden = !thr;
+      thrMsg.hidden = !thr;
+      valWrap.classList.toggle('is-single', !thr);
+    });
+    row.querySelector('.cm-method-del').addEventListener('click', () => {
+      if (rowsHost.children.length > 1) row.remove();
+    });
+    rowsHost.appendChild(row);
+  }
+
+  for (const m of initMethods) addMethodRow(m);
+  form.querySelector('#cm-add-method-row').addEventListener('click', () => addMethodRow({ name: '', returnJson: 'null' }));
+  form.querySelector('[data-cancel]').addEventListener('click', () => { modal.hidden = true; card.classList.remove('is-wide'); });
+
+  form.onsubmit = (ev) => {
+    ev.preventDefault();
+    const className = classEl.value.trim();
+    if (!className) return;
+    const mode = modeEl.value;
+    const methods = [];
+    if (mode !== 'source') {
+      for (const row of rowsHost.querySelectorAll('.cm-method-row')) {
+        const name = row.querySelector('[data-f="name"]').value.trim();
+        if (!name) continue;
+        const descriptor = row.querySelector('[data-f="descriptor"]').value.trim();
+        const action = row.querySelector('[data-f="action"]').value;
+        const entry = { name };
+        if (descriptor) entry.descriptor = descriptor;
+        if (action === 'throw') {
+          entry.throwClass = row.querySelector('[data-f="throwClass"]').value.trim() || 'java.lang.RuntimeException';
+          const msg = row.querySelector('[data-f="throwMessage"]').value.trim();
+          if (msg) entry.throwMessage = msg;
+        } else {
+          entry.returnJson = row.querySelector('[data-f="returnJson"]').value.trim();
+        }
+        methods.push(entry);
+      }
+    }
+    const mockObj = {
+      id: existing?.id || `cm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      enabled: existing ? existing.enabled !== false : true,
+      className,
+      mode,
+      methods,
+      ...(mode === 'source' ? { javaSource: sourceArea.value } : {}),
+      hits: existing?.hits || 0,
+    };
+    if (editIndex >= 0) state.config.debugging.classMocks[editIndex] = mockObj;
+    else state.config.debugging.classMocks.push(mockObj);
+
+    modal.hidden = true;
+    card.classList.remove('is-wide');
+    onConfigMutated();
+    renderBeans();
+  };
+  modal.hidden = false;
+  classEl.focus();
+}
+
+// ---- Standard Rule Modal (Endpoint Mock, Block, Redirect, Method Override) ----
 
 function openRuleModal(kind, preset = {}) {
   const modal = $('rule-modal');
+  const card = $('rule-modal-card');
   const form = $('rule-modal-form');
+  card.classList.remove('is-wide');
   const titles = { mock: 'Add endpoint mock', block: 'Add blocked call', redirect: 'Add host redirect', override: 'Add method return override' };
   $('rule-modal-title').textContent = titles[kind];
 
@@ -680,7 +1371,7 @@ function openRuleModal(kind, preset = {}) {
     </div><div class="modal-actions"><button type="button" class="cp-button" data-cancel>Cancel</button><button type="submit" class="cp-button primary">Save redirect</button></div>`;
   } else if (kind === 'override') {
     form.innerHTML = `<div class="modal-grid">
-      <div class="modal-field modal-wide"><label>Target (<code>package.Class#method</code>)</label><input name="target" required placeholder="lab.demo.tasks.service.TaskService#getGreeting"></div>
+      <div class="modal-field modal-wide"><label>Target (<code>package.Class#method</code>)</label><input name="target" required placeholder="pkg.service.MyService#getGreeting"></div>
       <div class="modal-field modal-wide"><label>Return value (constant string / number / boolean)</label><input name="value" placeholder="Overridden Greeting!"></div>
       <div class="modal-field modal-wide"><label>Or throw exception class (optional)</label><input name="throwClass" placeholder="java.lang.IllegalStateException"></div>
     </div><div class="modal-actions"><button type="button" class="cp-button" data-cancel>Cancel</button><button type="submit" class="cp-button primary">Save override</button></div>`;
@@ -745,6 +1436,8 @@ function diagnosticsPayload() {
     blocked: state.network.filter((e) => e.category === 'blocked').length,
   };
   return {
+    engine: state.activeEngine || resolveExecutionEngine(),
+    javaVersion: state.javaVersion || state.localJava?.version || null,
     jarSummary: state.jarSummary,
     status: state.running ? 'running' : state.lastError ? 'error' : 'inactive',
     appName: state.appName,
@@ -755,7 +1448,9 @@ function diagnosticsPayload() {
     beans: state.beans,
     routes: state.routes,
     stubbedApis: state.stubbedApis,
+    classMocks: state.config.debugging.classMocks,
     methodOverrides: state.config.debugging.methodOverrides,
+    debuggerState: debuggerController.state(),
     networkStats: netStats,
     relayState: state.relay,
     lastError: state.lastError,
@@ -792,12 +1487,12 @@ const DOCK_TITLES = {
   logs: 'Console (SLF4J / stdout)',
   network: 'Network (Inbound & Outbound)',
   beans: 'Beans & Config',
-  code: 'Code Browser (Bytecode & Resources)',
+  code: 'Code Browser & Debugger (Java · Bytecode · Info)',
   examples: 'Examples (Real Micronaut 4 JARs)',
 };
 
-function openDock(pane) {
-  if (state.activeDock === pane) {
+function openDock(pane, forceOpen = false) {
+  if (!forceOpen && state.activeDock === pane) {
     closeDock();
     return;
   }
@@ -810,13 +1505,20 @@ function openDock(pane) {
   for (const btn of document.querySelectorAll('.dock-btn')) {
     btn.classList.toggle('is-active', btn.dataset.pane === pane);
   }
-  if (pane === 'code' && !state.codeEntries && state.jarBytes) refreshCodeList();
+  if (pane === 'code') {
+    $('dock-paused-badge').hidden = true;
+    codeBrowser.onShown();
+    debuggerUi.onShown();
+  } else if (state.pausedInfo) {
+    $('dock-paused-badge').hidden = false;
+  }
 }
 
 function closeDock() {
   state.activeDock = null;
   $('tool-dock-panel').hidden = true;
   for (const btn of document.querySelectorAll('.dock-btn')) btn.classList.remove('is-active');
+  if (state.pausedInfo) $('dock-paused-badge').hidden = false;
 }
 
 // ---- Utilities ----
@@ -876,17 +1578,24 @@ $('demo-calc-btn').addEventListener('click', runCalcDemo);
 $('empty-calc-btn').addEventListener('click', runCalcDemo);
 $('open-examples-nav').addEventListener('click', () => openDock('examples'));
 
-// Stage buttons
+// Stage & Paused controls
 $('btn-restart').addEventListener('click', () => startCurrentJar());
 $('svc-restart').addEventListener('click', () => startCurrentJar());
 $('btn-stop').addEventListener('click', () => stopService());
 $('cancel-operation').addEventListener('click', () => {
   workerClient.call('cancel').catch(() => {});
   workerClient.terminate();
+  relayClient.stopLocalJava();
   state.loading = false;
   $('operation-panel').hidden = true;
   setStatus('idle', 'Operation cancelled');
 });
+$('paused-chip').addEventListener('click', () => openDock('code', true));
+$('paused-banner-open').addEventListener('click', () => openDock('code', true));
+$('paused-banner-resume').addEventListener('click', () => {
+  state.pausedInfo?.resume?.();
+});
+
 $('btn-copy-diag').addEventListener('click', copyDiagnostics);
 $('trace-copy-diag').addEventListener('click', copyDiagnostics);
 $('error-copy').addEventListener('click', copyDiagnostics);
@@ -898,7 +1607,7 @@ $('summary-close').addEventListener('click', () => { $('summary-overlay').hidden
 $('error-close').addEventListener('click', () => { $('error-panel').hidden = true; });
 
 $('btn-copy-curl').addEventListener('click', () => {
-  const base = state.relay.serviceUrl || `http://127.0.0.1:${state.port}`;
+  const base = state.localServiceUrl || state.relay.serviceUrl || `http://127.0.0.1:${state.port}`;
   const method = $('tester-method').value;
   const path = $('tester-path').value.trim() || '/health';
   const body = ['GET', 'HEAD'].includes(method) ? '' : $('tester-body').value.trim();
@@ -938,19 +1647,29 @@ bindInput('net-auto-expose', (el) => { state.config.network.autoExposeOnMachine 
 bindInput('net-connectivity', (el) => { state.config.network.connectivity = el.value; });
 bindInput('net-allow-all', (el) => { state.config.network.allowAllHosts = el.checked; });
 bindInput('net-allowed-hosts', (el) => { state.config.network.allowedHosts = el.value; });
+bindInput('exec-engine', (el) => { state.config.execution.engine = el.value; });
 bindInput('exec-tolerant', (el) => { state.config.execution.tolerantMode = el.value; });
 bindInput('exec-budget', (el) => { state.config.execution.maxInstructions = parseInt(el.value, 10) || 25000000; });
 bindInput('exec-heap', (el) => { state.config.execution.maxHeapObjects = parseInt(el.value, 10) || 500000; });
 
+$('btn-download-jdk').addEventListener('click', () => {
+  triggerLocalJavaDownload({ showOpPanel: false }).catch((err) => showError(err));
+});
+$('btn-check-jdk').addEventListener('click', async () => {
+  await relayClient.probeNow({ manual: true });
+  if (state.relay.connected) await relayClient.checkLocalJava();
+  renderLocalJavaStatus();
+});
 $('relay-reconnect').addEventListener('click', () => relayClient.probeNow({ manual: true }));
 $('relay-copy-cmd').addEventListener('click', () => copyText('npm run relay', 'Relay command copied: npm run relay'));
 $('hm-add').addEventListener('click', () => openRuleModal('redirect'));
 $('em-add').addEventListener('click', () => openRuleModal('mock'));
 $('bc-add').addEventListener('click', () => openRuleModal('block'));
+$('cm-add').addEventListener('click', () => openClassMockModal(-1));
 $('ov-add').addEventListener('click', () => openRuleModal('override'));
-$('rule-modal-close').addEventListener('click', () => { $('rule-modal').hidden = true; });
+$('rule-modal-close').addEventListener('click', () => { $('rule-modal').hidden = true; $('rule-modal-card').classList.remove('is-wide'); });
 $('controls-reset').addEventListener('click', () => {
-  state.config = defaultConfig();
+  state.config = normalizeConfig(defaultConfig());
   syncInputsFromConfig();
   onConfigMutated();
 });
@@ -961,10 +1680,10 @@ $('cp-filter').addEventListener('input', (e) => {
   let matched = 0;
   for (const grp of document.querySelectorAll('.cp-group')) {
     let grpMatch = false;
-    for (const item of grp.querySelectorAll('.cp-item, .cp-sub')) {
+    for (const item of grp.querySelectorAll('.cp-item, .cp-sub, .local-java-panel')) {
       const text = `${item.textContent} ${item.dataset.keywords || ''}`.toLowerCase();
       const ok = !q || text.includes(q);
-      if (item.classList.contains('cp-item')) item.hidden = !ok;
+      if (item.classList.contains('cp-item') || item.classList.contains('local-java-panel')) item.hidden = !ok;
       if (ok) grpMatch = true;
     }
     grp.hidden = Boolean(q && !grpMatch);
@@ -985,12 +1704,19 @@ $('cfg-import-file').addEventListener('change', async (e) => {
   const file = e.target.files?.[0];
   e.target.value = '';
   if (!file) return;
-  const res = validateConfigBundle(await file.text());
+  const rawText = await file.text();
+  const res = validateConfigBundle(rawText);
   if (!res.ok) {
     $('cfg-status').textContent = `Import rejected (nothing changed): ${res.error}`;
     return;
   }
-  state.config = res.config;
+  let parsed = null;
+  try { parsed = JSON.parse(rawText); } catch { /* ignore */ }
+  state.config = normalizeConfig({
+    ...res.config,
+    execution: { ...res.config.execution, ...(parsed?.config?.execution?.engine ? { engine: parsed.config.execution.engine } : {}) },
+    debugging: { ...res.config.debugging, ...(Array.isArray(parsed?.config?.debugging?.classMocks) ? { classMocks: parsed.config.debugging.classMocks } : {}) },
+  });
   syncInputsFromConfig();
   onConfigMutated();
   $('cfg-status').textContent = `Imported ${file.name}`;
@@ -1006,7 +1732,7 @@ $('log-filter').addEventListener('input', renderLogs);
 $('log-level').addEventListener('change', renderLogs);
 $('log-clear').addEventListener('click', () => { state.logs = []; renderLogs(); });
 $('log-save').addEventListener('click', () => {
-  const content = state.logs.map((l) => `${new Date(l.at).toISOString()} [${l.level}] ${l.logger}: ${l.message}`).join('\n');
+  const content = state.logs.map((l) => `${new Date(l.at || Date.now()).toISOString()} [${l.level}] ${l.logger}: ${l.message}`).join('\n');
   downloadFile(`${state.appName || 'micronaut-lab'}.log`, content);
 });
 $('net-filter').addEventListener('input', renderNetwork);
@@ -1016,8 +1742,6 @@ $('net-export-har').addEventListener('click', () => {
   const har = exportHar12(state.network, { includeBodies: true });
   downloadFile(`${state.appName || 'micronaut-lab'}.har`, JSON.stringify(har, null, 2), 'application/json');
 });
-$('code-filter').addEventListener('input', renderCodeTree);
-$('code-show-libs').addEventListener('change', refreshCodeList);
 
 // Drag handle resize for dock
 let resizing = false;
@@ -1027,7 +1751,7 @@ $('tool-dock-handle').addEventListener('pointerdown', (e) => {
 });
 window.addEventListener('pointermove', (e) => {
   if (!resizing) return;
-  const h = Math.max(150, Math.min(window.innerHeight * 0.72, window.innerHeight - e.clientY - 40));
+  const h = Math.max(180, Math.min(window.innerHeight * 0.78, window.innerHeight - e.clientY - 40));
   $('tool-dock-panel').style.height = `${h}px`;
 });
 window.addEventListener('pointerup', () => { resizing = false; });
@@ -1035,7 +1759,7 @@ window.addEventListener('pointerup', () => { resizing = false; });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!$('summary-overlay').hidden) $('summary-overlay').hidden = true;
-    else if (!$('rule-modal').hidden) $('rule-modal').hidden = true;
+    else if (!$('rule-modal').hidden) { $('rule-modal').hidden = true; $('rule-modal-card').classList.remove('is-wide'); }
     else if (state.activeDock) closeDock();
   }
 });
@@ -1049,11 +1773,17 @@ relayClient.configure({
 });
 relayClient.startAutoDiscovery();
 
-// Expose clean hook for automated Playwright / Chrome DevTools verification
+// Expose stable public APIs
+window.micronautLabCodeBrowser = codeBrowserApi;
+window.micronautLabDebugger = debuggerController;
 window.__micronautLab = {
   state,
   loadJarFromUrl,
   sendTesterRequest,
   openDock,
   selectEndpoint,
+  openClassMockModal,
+  codeBrowser: codeBrowserApi,
+  debugger: debuggerController,
+  relayClient,
 };
