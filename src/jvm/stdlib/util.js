@@ -1,7 +1,7 @@
 // JDK java.util.*, java.util.stream.*, java.util.function.*, java.util.concurrent.* host classes.
 
 import { ACC } from '../classfile.js';
-import { toInt32, toInt64 } from '../runtime-types.js';
+import { JavaThrown, toInt32, toInt64 } from '../runtime-types.js';
 
 async function mapKeyOf(vm, key) {
   if (key === null || key === undefined) return '__null__';
@@ -121,6 +121,27 @@ export function registerUtilClasses(vm) {
       'remove()V': (vm, self) => {
         if (self.nativeData.index > 0) self.nativeData.items.splice(--self.nativeData.index, 1);
       },
+      'forEachRemaining(Ljava/util/function/Consumer;)V': async (vm, self, [consumer]) => {
+        while (await vm.invoke(self.className, 'hasNext', '()Z', self, [], false)) {
+          const item = await vm.invoke(self.className, 'next', '()Ljava/lang/Object;', self, [], false);
+          await vm.invoke(consumer.className, 'accept', '(Ljava/lang/Object;)V', consumer, [item], false);
+        }
+      },
+    },
+  });
+
+  vm.defineHostClass({
+    name: 'java/util/Enumeration',
+    accessFlags: ACC.PUBLIC | ACC.INTERFACE | ACC.ABSTRACT,
+    methods: {
+      'hasMoreElements()Z': (vm, self) => (self.nativeData.index < self.nativeData.items.length ? 1 : 0),
+      'nextElement()Ljava/lang/Object;': (vm, self) => {
+        if (self.nativeData.index >= self.nativeData.items.length) {
+          throw vm.createJavaThrown('java/util/NoSuchElementException', 'Enumeration exhausted');
+        }
+        return self.nativeData.items[self.nativeData.index++];
+      },
+      'asIterator()Ljava/util/Iterator;': (vm, self) => vm.newObject('java/util/Iterator', self.nativeData),
     },
   });
 
@@ -693,6 +714,17 @@ export function registerUtilClasses(vm) {
         l.nativeData.items = await asyncSort(l.nativeData.items, (a, b) => jvmCompare(vm, a, b, c));
       },
       'reverse(Ljava/util/List;)V': (vm, _s, [l]) => { l.nativeData.items.reverse(); },
+      'emptyEnumeration()Ljava/util/Enumeration;': (vm) => vm.newObject('java/util/Enumeration', { items: [], index: 0 }),
+      'enumeration(Ljava/util/Collection;)Ljava/util/Enumeration;': (vm, _s, [col]) => {
+        return vm.newObject('java/util/Enumeration', { items: [...(col?.nativeData?.items || [])], index: 0 });
+      },
+      'list(Ljava/util/Enumeration;)Ljava/util/ArrayList;': async (vm, _s, [en]) => {
+        const items = [];
+        while (en && await vm.invoke(en.className, 'hasMoreElements', '()Z', en, [], false)) {
+          items.push(await vm.invoke(en.className, 'nextElement', '()Ljava/lang/Object;', en, [], false));
+        }
+        return makeList(vm, items);
+      },
     },
   });
 
@@ -892,4 +924,263 @@ export function registerUtilClasses(vm) {
     },
   });
   vm.defineHostClass({ name: 'java/util/concurrent/CompletionStage', accessFlags: ACC.PUBLIC | ACC.INTERFACE | ACC.ABSTRACT });
+
+  // java.util.ServiceLoader, ServiceLoader$Provider, and ServiceConfigurationError
+  // Reads real META-INF/services/<fqcn> descriptors from the loaded JAR, validates and loads each
+  // provider class, and invokes its real no-arg constructor (or public static provider() method).
+  vm.defineHostClass({
+    name: 'java/util/ServiceConfigurationError',
+    superClass: 'java/lang/Error',
+  });
+
+  const throwServiceConfigError = (vm, msg, causeJavaObj = null) => {
+    const err = vm.createJavaThrown('java/util/ServiceConfigurationError', msg);
+    if (causeJavaObj) err.javaObject.fields.cause = causeJavaObj;
+    throw err;
+  };
+
+  const readServiceProviderNames = (vm, serviceInternalName) => {
+    const serviceBinaryName = serviceInternalName.replace(/\//g, '.');
+    const resourcePath = `META-INF/services/${serviceBinaryName}`;
+    const text = vm.jar?.readText(resourcePath);
+    if (!text) return [];
+    const names = [];
+    const seen = new Set();
+    const cleanText = text.replace(/^\uFEFF/, '');
+    for (const rawLine of cleanText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')) {
+      const hashIdx = rawLine.indexOf('#');
+      const clean = (hashIdx >= 0 ? rawLine.slice(0, hashIdx) : rawLine).trim();
+      if (!clean) continue;
+      if (!/^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$/.test(clean)) {
+        throwServiceConfigError(vm, `${serviceBinaryName}: Illegal provider-class name: ${clean}`);
+      }
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        names.push(clean);
+      }
+    }
+    return names;
+  };
+
+  const ensureProviderNamesLoaded = (vm, loaderState) => {
+    if (loaderState.providerNames === null) {
+      loaderState.providerNames = readServiceProviderNames(vm, loaderState.serviceInternalName);
+      vm.trace(
+        `ServiceLoader(${loaderState.serviceInternalName.replace(/\//g, '.')}): discovered ${loaderState.providerNames.length} provider(s)`
+      );
+    }
+    return loaderState.providerNames;
+  };
+
+  const resolveServiceProviderClass = (vm, serviceInternalName, providerBinaryName) => {
+    const serviceBinaryName = serviceInternalName.replace(/\//g, '.');
+    const providerInternal = providerBinaryName.replace(/\./g, '/');
+    if (!vm.hasClass(providerInternal)) {
+      throwServiceConfigError(vm, `${serviceBinaryName}: Provider ${providerBinaryName} not found`);
+    }
+    const cls = vm.loadClassSync(providerInternal);
+    if (!cls) {
+      throwServiceConfigError(vm, `${serviceBinaryName}: Provider ${providerBinaryName} could not be loaded`);
+    }
+    if (!vm.isAssignableFrom(providerInternal, serviceInternalName)) {
+      throwServiceConfigError(vm, `${serviceBinaryName}: Provider ${providerBinaryName} not a subtype`);
+    }
+    return { cls, providerInternal };
+  };
+
+  const instantiateServiceProvider = async (vm, serviceInternalName, providerBinaryName) => {
+    const serviceBinaryName = serviceInternalName.replace(/\//g, '.');
+    const { providerInternal } = resolveServiceProviderClass(vm, serviceInternalName, providerBinaryName);
+
+    let cls;
+    try {
+      cls = await vm.ensureInitialized(providerInternal);
+    } catch (err) {
+      if (err instanceof JavaThrown) {
+        throwServiceConfigError(
+          vm,
+          `${serviceBinaryName}: Provider ${providerBinaryName} failed during class initialization`,
+          err.javaObject
+        );
+      }
+      throw err;
+    }
+
+    // Java 9+ static factory method: public static <S> provider()
+    let providerFactory = null;
+    for (const m of cls.methods.values()) {
+      if (
+        m.name === 'provider'
+        && m.descriptor
+        && m.descriptor.startsWith('()L')
+        && (m.isNativeHost || ((m.accessFlags & ACC.PUBLIC) && (m.accessFlags & ACC.STATIC)))
+      ) {
+        providerFactory = m;
+        break;
+      }
+    }
+
+    if (providerFactory) {
+      let inst;
+      try {
+        inst = await vm.invoke(providerInternal, 'provider', providerFactory.descriptor, null, [], true);
+      } catch (err) {
+        if (err instanceof JavaThrown) {
+          throwServiceConfigError(
+            vm,
+            `${serviceBinaryName}: Provider ${providerBinaryName}.provider() threw an exception`,
+            err.javaObject
+          );
+        }
+        throw err;
+      }
+      if (inst === null || inst === undefined) {
+        throwServiceConfigError(vm, `${serviceBinaryName}: Provider ${providerBinaryName}.provider() returned null`);
+      }
+      if (!vm.isInstanceOf(inst, serviceInternalName)) {
+        throwServiceConfigError(vm, `${serviceBinaryName}: Provider ${providerBinaryName}.provider() returned non-subtype`);
+      }
+      return inst;
+    }
+
+    if (cls.accessFlags & (ACC.INTERFACE | ACC.ABSTRACT)) {
+      throwServiceConfigError(vm, `${serviceBinaryName}: Provider ${providerBinaryName} cannot be instantiated (abstract/interface)`);
+    }
+
+    const ctor = cls.methods.get('<init>()V') || (cls.isHost ? cls.methods.get('<init>') : null);
+    if (!ctor) {
+      throwServiceConfigError(vm, `${serviceBinaryName}: Provider ${providerBinaryName} has no zero-argument constructor`);
+    }
+    if (!ctor.isNativeHost && !(ctor.accessFlags & ACC.PUBLIC)) {
+      throwServiceConfigError(vm, `${serviceBinaryName}: Provider ${providerBinaryName} zero-argument constructor is not public`);
+    }
+
+    try {
+      return await vm.newInstance(providerInternal, '()V', []);
+    } catch (err) {
+      if (err instanceof JavaThrown) {
+        throwServiceConfigError(
+          vm,
+          `${serviceBinaryName}: Provider ${providerBinaryName} could not be instantiated`,
+          err.javaObject
+        );
+      }
+      throw err;
+    }
+  };
+
+  vm.defineHostClass({
+    name: 'java/util/ServiceLoader$Provider',
+    accessFlags: ACC.PUBLIC | ACC.INTERFACE | ACC.ABSTRACT,
+    interfaces: ['java/util/function/Supplier'],
+    methods: {
+      'type()Ljava/lang/Class;': (vm, self) => {
+        const { providerInternal } = resolveServiceProviderClass(
+          vm,
+          self.nativeData.serviceInternalName,
+          self.nativeData.providerBinaryName
+        );
+        return vm.getClassObject(providerInternal);
+      },
+      'get()Ljava/lang/Object;': async (vm, self) => {
+        return await instantiateServiceProvider(
+          vm,
+          self.nativeData.serviceInternalName,
+          self.nativeData.providerBinaryName
+        );
+      },
+    },
+  });
+
+  vm.defineHostClass({
+    name: 'java/util/ServiceLoader$LazyIterator',
+    interfaces: ['java/util/Iterator'],
+    methods: {
+      'hasNext()Z': (vm, self) => {
+        const state = self.nativeData.loader.nativeData;
+        const names = ensureProviderNamesLoaded(vm, state);
+        return self.nativeData.index < names.length ? 1 : 0;
+      },
+      'next()Ljava/lang/Object;': async (vm, self) => {
+        const state = self.nativeData.loader.nativeData;
+        const names = ensureProviderNamesLoaded(vm, state);
+        if (self.nativeData.index >= names.length) {
+          throw vm.createJavaThrown('java/util/NoSuchElementException', 'No more service providers');
+        }
+        const idx = self.nativeData.index++;
+        if (self.nativeData.generation === state.generation && idx < state.cachedInstances.length && state.cachedInstances[idx] !== undefined) {
+          return state.cachedInstances[idx];
+        }
+        const inst = await instantiateServiceProvider(vm, state.serviceInternalName, names[idx]);
+        if (self.nativeData.generation === state.generation) {
+          state.cachedInstances[idx] = inst;
+        }
+        return inst;
+      },
+      'remove()V': (vm) => {
+        throw vm.createJavaThrown('java/lang/UnsupportedOperationException', 'ServiceLoader iterator does not support remove()');
+      },
+      'forEachRemaining(Ljava/util/function/Consumer;)V': async (vm, self, [consumer]) => {
+        while (await vm.invoke(self.className, 'hasNext', '()Z', self, [], false)) {
+          const item = await vm.invoke(self.className, 'next', '()Ljava/lang/Object;', self, [], false);
+          await vm.invoke(consumer.className, 'accept', '(Ljava/lang/Object;)V', consumer, [item], false);
+        }
+      },
+    },
+  });
+
+  const createServiceLoader = (vm, serviceCls, classLoader = null) => {
+    if (!serviceCls) {
+      throw vm.createJavaThrown('java/lang/NullPointerException', 'Service interface cannot be null');
+    }
+    return vm.newObject('java/util/ServiceLoader', {
+      serviceInternalName: serviceCls.nativeData,
+      classLoader,
+      providerNames: null,
+      cachedInstances: [],
+      generation: 0,
+    });
+  };
+
+  vm.defineHostClass({
+    name: 'java/util/ServiceLoader',
+    interfaces: ['java/lang/Iterable'],
+    methods: {
+      'load(Ljava/lang/Class;)Ljava/util/ServiceLoader;': (vm, _s, [serviceCls]) => createServiceLoader(vm, serviceCls, null),
+      'load(Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;': (vm, _s, [serviceCls, cl]) => createServiceLoader(vm, serviceCls, cl),
+      'loadInstalled(Ljava/lang/Class;)Ljava/util/ServiceLoader;': (vm, _s, [serviceCls]) => createServiceLoader(vm, serviceCls, null),
+      'iterator()Ljava/util/Iterator;': (vm, self) => vm.newObject('java/util/ServiceLoader$LazyIterator', {
+        loader: self,
+        index: 0,
+        generation: self.nativeData.generation,
+      }),
+      'findFirst()Ljava/util/Optional;': async (vm, self) => {
+        const iter = vm.newObject('java/util/ServiceLoader$LazyIterator', {
+          loader: self,
+          index: 0,
+          generation: self.nativeData.generation,
+        });
+        const has = await vm.invoke(iter.className, 'hasNext', '()Z', iter, [], false);
+        if (!has) return emptyOpt;
+        const first = await vm.invoke(iter.className, 'next', '()Ljava/lang/Object;', iter, [], false);
+        return vm.newObject('java/util/Optional', { value: first });
+      },
+      'stream()Ljava/util/stream/Stream;': (vm, self) => {
+        const names = ensureProviderNamesLoaded(vm, self.nativeData);
+        const providers = names.map((providerBinaryName) => vm.newObject('java/util/ServiceLoader$Provider', {
+          serviceInternalName: self.nativeData.serviceInternalName,
+          providerBinaryName,
+        }));
+        return makeStream(vm, providers);
+      },
+      'reload()V': (vm, self) => {
+        self.nativeData.generation++;
+        self.nativeData.providerNames = null;
+        self.nativeData.cachedInstances = [];
+      },
+      'toString()Ljava/lang/String;': (vm, self) => {
+        return vm.newString(`java.util.ServiceLoader[${self.nativeData.serviceInternalName.replace(/\//g, '.')}]`);
+      },
+    },
+  });
 }

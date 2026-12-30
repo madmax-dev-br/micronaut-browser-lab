@@ -169,6 +169,11 @@ export class MicronautWorkerClient {
     return await this.call('loadJarForInspection', { bytes: copy, fileName }, [copy.buffer]);
   }
 
+  async analyzeJar({ bytes, fileName = 'app.jar' } = {}) {
+    const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+    return await this.call('analyzeJar', { bytes: copy, fileName }, [copy.buffer]);
+  }
+
   async request(req) {
     return await this.call('handleRequest', req);
   }

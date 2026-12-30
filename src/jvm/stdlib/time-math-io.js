@@ -268,6 +268,26 @@ export function registerTimeMathIoClasses(vm) {
     name: 'java/io/InputStream',
     interfaces: ['java/io/Closeable'],
     methods: {
+      'read()I': (vm, self) => {
+        const buf = self.nativeData?.buf;
+        if (!buf || self.nativeData.pos >= buf.length) return -1;
+        return buf[self.nativeData.pos++] & 0xff;
+      },
+      'read([B)I': (vm, self, [arr]) => {
+        const buf = self.nativeData?.buf;
+        if (!buf || self.nativeData.pos >= buf.length) return -1;
+        const n = Math.min(arr.data.length, buf.length - self.nativeData.pos);
+        for (let i = 0; i < n; i++) arr.data[i] = (buf[self.nativeData.pos++] << 24) >> 24;
+        return n | 0;
+      },
+      'read([BII)I': (vm, self, [arr, off, len]) => {
+        if (len === 0) return 0;
+        const buf = self.nativeData?.buf;
+        if (!buf || self.nativeData.pos >= buf.length) return -1;
+        const n = Math.min(len, buf.length - self.nativeData.pos);
+        for (let i = 0; i < n; i++) arr.data[off + i] = (buf[self.nativeData.pos++] << 24) >> 24;
+        return n | 0;
+      },
       'readAllBytes()[B': (vm, self) => {
         const buf = self.nativeData?.buf || new Uint8Array(0);
         const pos = self.nativeData?.pos || 0;
@@ -287,8 +307,77 @@ export function registerTimeMathIoClasses(vm) {
       '<init>([B)V': (vm, self, [arr]) => {
         self.nativeData = { buf: new Uint8Array(arr.data.buffer, arr.data.byteOffset, arr.data.byteLength), pos: 0 };
       },
-      'read()I': (vm, self) => (self.nativeData.pos < self.nativeData.buf.length ? self.nativeData.buf[self.nativeData.pos++] : -1),
+      'read()I': (vm, self) => (self.nativeData.pos < self.nativeData.buf.length ? (self.nativeData.buf[self.nativeData.pos++] & 0xff) : -1),
       'available()I': (vm, self) => self.nativeData.buf.length - self.nativeData.pos,
+    },
+  });
+
+  // java.io.Reader, InputStreamReader, BufferedReader (supports reading META-INF/services/* via ClassLoader.getResources)
+  vm.defineHostClass({
+    name: 'java/io/Reader',
+    interfaces: ['java/io/Closeable'],
+    methods: {
+      '<init>()V': (vm, self) => { self.nativeData = { text: '', pos: 0 }; },
+      'read()I': (vm, self) => {
+        const text = self.nativeData?.text ?? '';
+        const pos = self.nativeData?.pos ?? 0;
+        if (pos >= text.length) return -1;
+        self.nativeData.pos = pos + 1;
+        return text.charCodeAt(pos);
+      },
+      'close()V': () => {},
+    },
+  });
+
+  const initInputStreamReader = (vm, self, inStream) => {
+    if (!inStream) throw vm.createJavaThrown('java/lang/NullPointerException', 'InputStream is null');
+    const buf = inStream.nativeData?.buf || new Uint8Array(0);
+    const pos = inStream.nativeData?.pos || 0;
+    const text = textDecoder.decode(buf.subarray(pos));
+    inStream.nativeData.pos = buf.length;
+    self.nativeData = { text, pos: 0 };
+  };
+  vm.defineHostClass({
+    name: 'java/io/InputStreamReader',
+    superClass: 'java/io/Reader',
+    methods: {
+      '<init>(Ljava/io/InputStream;)V': (vm, self, [inStream]) => initInputStreamReader(vm, self, inStream),
+      '<init>(Ljava/io/InputStream;Ljava/nio/charset/Charset;)V': (vm, self, [inStream]) => initInputStreamReader(vm, self, inStream),
+      '<init>(Ljava/io/InputStream;Ljava/lang/String;)V': (vm, self, [inStream]) => initInputStreamReader(vm, self, inStream),
+    },
+  });
+
+  const splitBufferedLines = (text) => {
+    if (!text) return [];
+    const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const parts = normalized.split('\n');
+    // Match BufferedReader.readLine(): a trailing newline does not produce an extra empty line
+    if (parts.length > 0 && parts[parts.length - 1] === '') parts.pop();
+    return parts;
+  };
+  vm.defineHostClass({
+    name: 'java/io/BufferedReader',
+    superClass: 'java/io/Reader',
+    methods: {
+      '<init>(Ljava/io/Reader;)V': (vm, self, [reader]) => {
+        const text = reader?.nativeData?.text ?? '';
+        self.nativeData = { text, pos: 0, lines: splitBufferedLines(text), lineIdx: 0 };
+      },
+      '<init>(Ljava/io/Reader;I)V': (vm, self, [reader]) => {
+        const text = reader?.nativeData?.text ?? '';
+        self.nativeData = { text, pos: 0, lines: splitBufferedLines(text), lineIdx: 0 };
+      },
+      'readLine()Ljava/lang/String;': (vm, self) => {
+        const lines = self.nativeData?.lines || [];
+        if (self.nativeData.lineIdx >= lines.length) return null;
+        return vm.newString(lines[self.nativeData.lineIdx++]);
+      },
+      'lines()Ljava/util/stream/Stream;': (vm, self) => {
+        const lines = self.nativeData?.lines || [];
+        const rest = lines.slice(self.nativeData.lineIdx).map((s) => vm.newString(s));
+        self.nativeData.lineIdx = lines.length;
+        return vm.newObject('java/util/stream/Stream', { items: rest });
+      },
     },
   });
 

@@ -43,6 +43,75 @@ export function registerNetLoggingJsonClasses(vm) {
     },
   });
 
+  const makeUrlData = (spec) => {
+    const href = String(spec || '');
+    const jarMatch = /^jar:file:\/\/\/[^!]*!\/(.*)$/.exec(href);
+    if (jarMatch) {
+      return { href, protocol: 'jar', host: '', port: -1, path: href.slice(4), jarEntry: jarMatch[1] };
+    }
+    try {
+      const parsed = new URL(href);
+      return {
+        href,
+        protocol: parsed.protocol.replace(/:$/, ''),
+        host: parsed.hostname || '',
+        port: parsed.port ? parseInt(parsed.port, 10) : -1,
+        path: parsed.pathname || '',
+        jarEntry: null,
+      };
+    } catch {
+      return { href, protocol: '', host: '', port: -1, path: href, jarEntry: null };
+    }
+  };
+
+  vm.defineHostClass({
+    name: 'java/net/URLConnection',
+    methods: {
+      'getInputStream()Ljava/io/InputStream;': async (vm, self) => {
+        return await vm.invoke('java/net/URL', 'openStream', '()Ljava/io/InputStream;', self.nativeData.url, [], false);
+      },
+      'setUseCaches(Z)V': () => {},
+      'connect()V': () => {},
+    },
+  });
+
+  vm.defineHostClass({
+    name: 'java/net/URL',
+    interfaces: ['java/io/Serializable'],
+    methods: {
+      '<init>(Ljava/lang/String;)V': (vm, self, [s]) => {
+        const href = vm.readString(s);
+        if (!href) throw vm.createJavaThrown('java/io/IOException', 'Malformed URL: null');
+        self.nativeData = makeUrlData(href);
+      },
+      'openStream()Ljava/io/InputStream;': (vm, self) => {
+        const entry = self.nativeData?.jarEntry;
+        if (entry != null) {
+          const bytes = vm.jar?.readBytes(entry);
+          if (!bytes) throw vm.createJavaThrown('java/io/IOException', `JAR entry not found: ${entry}`);
+          return vm.newObject('java/io/ByteArrayInputStream', { buf: bytes, pos: 0 });
+        }
+        throw vm.createJavaThrown('java/io/IOException', `Cannot open stream for URL: ${self.nativeData?.href || ''}`);
+      },
+      'openConnection()Ljava/net/URLConnection;': (vm, self) => vm.newObject('java/net/URLConnection', { url: self }),
+      'getProtocol()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData?.protocol || ''),
+      'getHost()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData?.host || ''),
+      'getPort()I': (vm, self) => (self.nativeData?.port ?? -1) | 0,
+      'getPath()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData?.path || ''),
+      'getFile()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData?.path || ''),
+      'toExternalForm()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData?.href || ''),
+      'toString()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData?.href || ''),
+      'toURI()Ljava/net/URI;': (vm, self) => vm.newObject('java/net/URI', self.nativeData?.href || ''),
+      'equals(Ljava/lang/Object;)Z': (vm, self, [o]) => (o && o.className === 'java/net/URL' && o.nativeData?.href === self.nativeData?.href ? 1 : 0),
+      'hashCode()I': (vm, self) => {
+        const s = self.nativeData?.href || '';
+        let h = 0;
+        for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+        return h;
+      },
+    },
+  });
+
   vm.defineHostClass({
     name: 'java/net/URLEncoder',
     methods: {

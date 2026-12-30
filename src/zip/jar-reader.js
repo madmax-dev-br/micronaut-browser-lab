@@ -83,13 +83,16 @@ const FIXED_DIST = (() => {
   return buildHuffman(lens, 32);
 })();
 
-export function inflateRawSync(src, expectedSize = 0) {
+export function inflateRawSync(src, expectedSize = 0, maxBytes = 0) {
   let pos = 0;
   let bitBuf = 0;
   let bitCnt = 0;
   const srcLen = src.length;
 
-  let out = new Uint8Array(expectedSize > 0 ? expectedSize : Math.max(256, srcLen * 2));
+  const initSize = maxBytes > 0
+    ? maxBytes
+    : (expectedSize > 0 ? expectedSize : Math.max(256, srcLen * 2));
+  let out = new Uint8Array(initSize);
   let outPos = 0;
 
   function ensureOut(extra) {
@@ -146,10 +149,21 @@ export function inflateRawSync(src, expectedSize = 0) {
       pos += 4;
       if ((len ^ 0xffff) !== nlen) throw new Error('Corrupt stored DEFLATE block length');
       if (pos + len > srcLen) throw new Error('Truncated stored DEFLATE payload');
-      ensureOut(len);
-      out.set(src.subarray(pos, pos + len), outPos);
-      pos += len;
-      outPos += len;
+      if (maxBytes > 0) {
+        const take = Math.min(len, maxBytes - outPos);
+        if (take > 0) {
+          ensureOut(take);
+          out.set(src.subarray(pos, pos + take), outPos);
+          outPos += take;
+        }
+        pos += len;
+        if (outPos >= maxBytes) return out.subarray(0, maxBytes);
+      } else {
+        ensureOut(len);
+        out.set(src.subarray(pos, pos + len), outPos);
+        pos += len;
+        outPos += len;
+      }
     } else if (btype === 1 || btype === 2) {
       let litHuff = FIXED_LIT_LEN;
       let distHuff = FIXED_DIST;
@@ -190,6 +204,7 @@ export function inflateRawSync(src, expectedSize = 0) {
         if (sym < 256) {
           ensureOut(1);
           out[outPos++] = sym;
+          if (maxBytes > 0 && outPos >= maxBytes) return out.subarray(0, maxBytes);
         } else if (sym === 256) {
           break;
         } else {
@@ -200,11 +215,13 @@ export function inflateRawSync(src, expectedSize = 0) {
           if (distSym >= DIST_BASE.length) throw new Error(`Invalid distance symbol ${distSym}`);
           const dist = DIST_BASE[distSym] + readBits(DIST_EXTRA[distSym]);
           if (dist > outPos) throw new Error(`Invalid back-reference distance ${dist} > ${outPos}`);
-          ensureOut(length);
+          const copyLen = maxBytes > 0 ? Math.min(length, maxBytes - outPos) : length;
+          ensureOut(copyLen);
           let copyFrom = outPos - dist;
-          for (let i = 0; i < length; i++) {
+          for (let i = 0; i < copyLen; i++) {
             out[outPos++] = out[copyFrom++];
           }
+          if (maxBytes > 0 && outPos >= maxBytes) return out.subarray(0, maxBytes);
         }
       }
     } else {
@@ -226,6 +243,23 @@ function readU64AsNumber(bytes, off) {
   const lo = readU32(bytes, off);
   const hi = readU32(bytes, off + 4);
   return hi * 0x100000000 + lo;
+}
+
+export function parseServiceConfig(text) {
+  if (!text) return [];
+  const providers = [];
+  const seen = new Set();
+  const cleanText = String(text).replace(/^\uFEFF/, '');
+  for (const rawLine of cleanText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')) {
+    const hashIdx = rawLine.indexOf('#');
+    const clean = (hashIdx >= 0 ? rawLine.slice(0, hashIdx) : rawLine).trim();
+    if (!clean) continue;
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      providers.push(clean);
+    }
+  }
+  return providers;
 }
 
 export function parseManifest(text) {
@@ -381,6 +415,39 @@ export class JarArchive {
     // Cache small resources & classes (limit total cache entries to prevent unbounded memory)
     if (this._cache.size < 4096) this._cache.set(name, out);
     return out;
+  }
+
+  readBytesPrefix(name, maxBytes = 8) {
+    const cached = this._cache.get(name);
+    if (cached) return cached.subarray(0, Math.min(cached.length, maxBytes));
+    const entry = this.entries.get(name);
+    if (!entry) return null;
+    const b = this.bytes;
+    const off = entry.lfhOffset;
+    if (off + 30 > b.length || readU32(b, off) !== LFH_SIG) {
+      throw new Error(`Invalid local file header for ${name} at offset ${off}`);
+    }
+    const nameLen = readU16(b, off + 26);
+    const extraLen = readU16(b, off + 28);
+    const dataStart = off + 30 + nameLen + extraLen;
+    const dataEnd = dataStart + entry.compSize;
+    if (dataEnd > b.length) throw new Error(`Truncated JAR entry data for ${name}`);
+
+    const raw = b.subarray(dataStart, dataEnd);
+    if (entry.method === 0) {
+      return raw.subarray(0, Math.min(raw.length, maxBytes));
+    }
+    if (entry.method === 8) {
+      return inflateRawSync(raw, Math.min(entry.uncompSize || maxBytes, maxBytes), maxBytes);
+    }
+    throw new Error(`Unsupported ZIP compression method ${entry.method} for ${name}`);
+  }
+
+  readServiceProviders(serviceName) {
+    if (!serviceName) return [];
+    const binaryName = String(serviceName).replace(/\//g, '.');
+    const text = this.readText(`META-INF/services/${binaryName}`);
+    return parseServiceConfig(text);
   }
 
   readText(name) {

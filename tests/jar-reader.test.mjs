@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { JarArchive } from '../src/zip/jar-reader.js';
+import { JarArchive, parseServiceConfig } from '../src/zip/jar-reader.js';
 import { parseClassFile, disassembleClass } from '../src/jvm/classfile.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -52,4 +52,22 @@ test('JarArchive parses Java 21 Record attribute and MethodParameters from thin 
   const getById = ctrlCf.methods.find((m) => m.name === 'getById');
   assert.ok(getById);
   assert.equal(getById.parameters[0]?.name, 'id');
+});
+
+test('JarArchive.readBytesPrefix reads 8-byte .class header identically to full inflate and parseServiceConfig strips comments/duplicates', () => {
+  const jar = new JarArchive(readFileSync(fatJarPath), 'micronaut-tasks-demo-all.jar');
+  const prefix = jar.readBytesPrefix('lab/demo/tasks/controller/TaskController.class', 8);
+  const full = jar.readClassBytes('lab/demo/tasks/controller/TaskController');
+  assert.equal(prefix.length, 8);
+  assert.deepEqual([...prefix], [...full.subarray(0, 8)]);
+  assert.equal(jar.readBytesPrefix('non/existent/Entry.class', 8), null);
+
+  assert.ok(jar.serviceEntries.size >= 10);
+  const slf4jProviders = jar.readServiceProviders('org.slf4j.spi.SLF4JServiceProvider');
+  assert.ok(slf4jProviders.length >= 1);
+
+  assert.deepEqual(
+    parseServiceConfig('# header\n\n  com.example.A  # inline\r\ncom.example.A\ncom.example.B\n   # trailing\n'),
+    ['com.example.A', 'com.example.B']
+  );
 });

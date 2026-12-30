@@ -79,6 +79,79 @@ export function registerLangClasses(vm) {
     },
   });
 
+  const systemClassLoader = vm.newObject('java/lang/ClassLoader', { name: 'app' });
+
+  const makeJarResourceUrl = (vm, rawPath) => {
+    const p = String(rawPath || '').replace(/^\/+/, '');
+    if (!p || !vm.jar?.has(p)) return null;
+    const jarName = vm.jar.fileName || 'app.jar';
+    const href = `jar:file:///${jarName}!/${p}`;
+    return vm.newObject('java/net/URL', {
+      href,
+      protocol: 'jar',
+      host: '',
+      port: -1,
+      path: `file:///${jarName}!/${p}`,
+      jarEntry: p,
+    });
+  };
+
+  const makeJarResourcesEnum = (vm, rawPath) => {
+    const url = makeJarResourceUrl(vm, rawPath);
+    return vm.newObject('java/util/Enumeration', { items: url ? [url] : [], index: 0 });
+  };
+
+  const classObjToDesc = (clsObj) => {
+    const n = clsObj?.nativeData || 'java/lang/Object';
+    if (n.length === 1 || n.startsWith('[')) return n;
+    return `L${n};`;
+  };
+
+  const lookupConstructor = (vm, className, paramTypesArr) => {
+    const paramObjs = paramTypesArr?.data || [];
+    const paramDescs = paramObjs.map(classObjToDesc);
+    const ctorDesc = `(${paramDescs.join('')})V`;
+    const cls = vm.loadClassSync(className);
+    const hasCtor = cls && (
+      cls.methods.has(`<init>${ctorDesc}`)
+      || (cls.isHost && cls.methods.has('<init>'))
+    );
+    if (!hasCtor) {
+      throw vm.createJavaThrown(
+        'java/lang/NoSuchMethodException',
+        `${className.replace(/\//g, '.')}.<init>${ctorDesc}`
+      );
+    }
+    return vm.newObject('java/lang/reflect/Constructor', {
+      className,
+      descriptor: ctorDesc,
+      paramDescs,
+    });
+  };
+
+  // java.lang.reflect.Constructor (supports reflective no-arg / parameterized instantiation)
+  vm.defineHostClass({
+    name: 'java/lang/reflect/Constructor',
+    methods: {
+      'setAccessible(Z)V': () => {},
+      'trySetAccessible()Z': () => 1,
+      'getDeclaringClass()Ljava/lang/Class;': (vm, self) => vm.getClassObject(self.nativeData.className),
+      'getName()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData.className.replace(/\//g, '.')),
+      'getParameterCount()I': (vm, self) => self.nativeData.paramDescs.length | 0,
+      'newInstance([Ljava/lang/Object;)Ljava/lang/Object;': async (vm, self, [argsArr]) => {
+        const rawArgs = argsArr?.data || [];
+        const paramDescs = self.nativeData.paramDescs || [];
+        if (rawArgs.length !== paramDescs.length) {
+          throw vm.createJavaThrown('java/lang/IllegalArgumentException', `Wrong number of arguments: expected ${paramDescs.length}, got ${rawArgs.length}`);
+        }
+        const coerced = paramDescs.map((desc, i) => (
+          desc.length === 1 ? vm.unboxPrimitive(rawArgs[i], desc) : rawArgs[i]
+        ));
+        return await vm.newInstance(self.nativeData.className, self.nativeData.descriptor, coerced);
+      },
+    },
+  });
+
   // java.lang.Class
   vm.defineHostClass({
     name: 'java/lang/Class',
@@ -118,7 +191,16 @@ export function registerLangClasses(vm) {
         const c = vm.loadClassSync(self.nativeData);
         return c && c.superClass ? vm.getClassObject(c.superClass) : null;
       },
-      'getClassLoader()Ljava/lang/ClassLoader;': (vm) => vm.newObject('java/lang/ClassLoader'),
+      'getClassLoader()Ljava/lang/ClassLoader;': () => systemClassLoader,
+      'getResource(Ljava/lang/String;)Ljava/net/URL;': (vm, self, [pathObj]) => {
+        let p = vm.readString(pathObj) || '';
+        if (p.startsWith('/')) p = p.slice(1);
+        else {
+          const pkg = self.nativeData.includes('/') ? self.nativeData.slice(0, self.nativeData.lastIndexOf('/') + 1) : '';
+          p = pkg + p;
+        }
+        return makeJarResourceUrl(vm, p);
+      },
       'getResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;': (vm, self, [pathObj]) => {
         let p = vm.readString(pathObj) || '';
         if (p.startsWith('/')) p = p.slice(1);
@@ -131,9 +213,41 @@ export function registerLangClasses(vm) {
         return vm.newObject('java/io/ByteArrayInputStream', { buf: bytes, pos: 0 });
       },
       'forName(Ljava/lang/String;)Ljava/lang/Class;': async (vm, _self, [nameObj]) => {
-        const internal = vm.readString(nameObj).replace(/\./g, '/');
+        const name = vm.readString(nameObj);
+        const internal = name.replace(/\./g, '/');
+        if (!vm.hasClass(internal)) {
+          throw vm.createJavaThrown('java/lang/ClassNotFoundException', name);
+        }
         await vm.ensureInitialized(internal);
         return vm.getClassObject(internal);
+      },
+      'forName(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;': async (vm, _self, [nameObj, initialize]) => {
+        const name = vm.readString(nameObj);
+        const internal = name.replace(/\./g, '/');
+        if (!vm.hasClass(internal)) {
+          throw vm.createJavaThrown('java/lang/ClassNotFoundException', name);
+        }
+        if (initialize) await vm.ensureInitialized(internal);
+        else vm.loadClassSync(internal);
+        return vm.getClassObject(internal);
+      },
+      'getDeclaredConstructor([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;': (vm, self, [paramTypesArr]) => {
+        return lookupConstructor(vm, self.nativeData, paramTypesArr);
+      },
+      'getConstructor([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;': (vm, self, [paramTypesArr]) => {
+        return lookupConstructor(vm, self.nativeData, paramTypesArr);
+      },
+      'newInstance()Ljava/lang/Object;': async (vm, self) => {
+        return await vm.newInstance(self.nativeData, '()V', []);
+      },
+      'cast(Ljava/lang/Object;)Ljava/lang/Object;': (vm, self, [obj]) => {
+        if (obj !== null && obj !== undefined && !vm.isInstanceOf(obj, self.nativeData)) {
+          throw vm.createJavaThrown(
+            'java/lang/ClassCastException',
+            `Cannot cast ${obj.className.replace(/\//g, '.')} to ${self.nativeData.replace(/\//g, '.')}`
+          );
+        }
+        return obj;
       },
       'desiredAssertionStatus()Z': () => 0,
     },
@@ -143,18 +257,50 @@ export function registerLangClasses(vm) {
     name: 'java/lang/ClassLoader',
     methods: {
       '<init>()V': () => {},
+      'getResource(Ljava/lang/String;)Ljava/net/URL;': (vm, _self, [pathObj]) => {
+        return makeJarResourceUrl(vm, vm.readString(pathObj));
+      },
+      'getResources(Ljava/lang/String;)Ljava/util/Enumeration;': (vm, _self, [pathObj]) => {
+        return makeJarResourcesEnum(vm, vm.readString(pathObj));
+      },
       'getResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;': (vm, _self, [pathObj]) => {
         const p = (vm.readString(pathObj) || '').replace(/^\/+/, '');
         const bytes = vm.jar?.readBytes(p);
         if (!bytes) return null;
         return vm.newObject('java/io/ByteArrayInputStream', { buf: bytes, pos: 0 });
       },
+      'getSystemResource(Ljava/lang/String;)Ljava/net/URL;': (vm, _self, [pathObj]) => {
+        return makeJarResourceUrl(vm, vm.readString(pathObj));
+      },
+      'getSystemResources(Ljava/lang/String;)Ljava/util/Enumeration;': (vm, _self, [pathObj]) => {
+        return makeJarResourcesEnum(vm, vm.readString(pathObj));
+      },
+      'getSystemResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;': (vm, _self, [pathObj]) => {
+        const p = (vm.readString(pathObj) || '').replace(/^\/+/, '');
+        const bytes = vm.jar?.readBytes(p);
+        if (!bytes) return null;
+        return vm.newObject('java/io/ByteArrayInputStream', { buf: bytes, pos: 0 });
+      },
       'loadClass(Ljava/lang/String;)Ljava/lang/Class;': async (vm, _self, [nameObj]) => {
-        const internal = vm.readString(nameObj).replace(/\./g, '/');
-        await vm.ensureInitialized(internal);
+        const name = vm.readString(nameObj);
+        const internal = name.replace(/\./g, '/');
+        if (!vm.hasClass(internal)) {
+          throw vm.createJavaThrown('java/lang/ClassNotFoundException', name);
+        }
+        vm.loadClassSync(internal);
         return vm.getClassObject(internal);
       },
-      'getSystemClassLoader()Ljava/lang/ClassLoader;': (vm) => vm.newObject('java/lang/ClassLoader'),
+      'loadClass(Ljava/lang/String;Z)Ljava/lang/Class;': async (vm, _self, [nameObj]) => {
+        const name = vm.readString(nameObj);
+        const internal = name.replace(/\./g, '/');
+        if (!vm.hasClass(internal)) {
+          throw vm.createJavaThrown('java/lang/ClassNotFoundException', name);
+        }
+        vm.loadClassSync(internal);
+        return vm.getClassObject(internal);
+      },
+      'getParent()Ljava/lang/ClassLoader;': () => null,
+      'getSystemClassLoader()Ljava/lang/ClassLoader;': () => systemClassLoader,
     },
   });
 
@@ -695,13 +841,18 @@ export function registerLangClasses(vm) {
     },
   });
 
-  const mainThread = vm.newObject('java/lang/Thread', { name: 'main' });
+  const mainThread = vm.newObject('java/lang/Thread', { name: 'main', contextClassLoader: systemClassLoader });
   vm.defineHostClass({
     name: 'java/lang/Thread',
     interfaces: ['java/lang/Runnable'],
     methods: {
       'currentThread()Ljava/lang/Thread;': () => mainThread,
       'getName()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData?.name || 'main'),
+      'getContextClassLoader()Ljava/lang/ClassLoader;': (vm, self) => self.nativeData?.contextClassLoader ?? systemClassLoader,
+      'setContextClassLoader(Ljava/lang/ClassLoader;)V': (vm, self, [cl]) => {
+        if (!self.nativeData) self.nativeData = { name: 'main' };
+        self.nativeData.contextClassLoader = cl;
+      },
       'sleep(J)V': async (vm, _s, [ms]) => {
         const clamped = Math.min(Math.max(Number(ms), 0), 30_000);
         await new Promise((r) => setTimeout(r, clamped));
@@ -806,6 +957,18 @@ export function registerLangClasses(vm) {
         self.nativeData.stack = vm.captureStack();
         return self;
       },
+      'addSuppressed(Ljava/lang/Throwable;)V': (vm, self, [ex]) => {
+        if (!ex || ex === self) return;
+        if (!self.nativeData) self.nativeData = {};
+        if (!Array.isArray(self.nativeData.suppressed)) self.nativeData.suppressed = [];
+        self.nativeData.suppressed.push(ex);
+      },
+      'getSuppressed()[Ljava/lang/Throwable;': (vm, self) => {
+        const list = self.nativeData?.suppressed || [];
+        const arr = vm.newArray('Ljava/lang/Throwable;', list.length);
+        for (let i = 0; i < list.length; i++) arr.data[i] = list[i];
+        return arr;
+      },
     },
   });
 
@@ -829,7 +992,11 @@ export function registerLangClasses(vm) {
     ['java/lang/ConcurrentModificationException', 'java/lang/RuntimeException'],
     ['java/lang/ClassNotFoundException', 'java/lang/Exception'],
     ['java/lang/NoSuchMethodException', 'java/lang/Exception'],
+    ['java/lang/InstantiationException', 'java/lang/Exception'],
+    ['java/lang/IllegalAccessException', 'java/lang/Exception'],
+    ['java/lang/reflect/InvocationTargetException', 'java/lang/Exception'],
     ['java/lang/InterruptedException', 'java/lang/Exception'],
+    ['java/net/MalformedURLException', 'java/io/IOException'],
     ['java/lang/OutOfMemoryError', 'java/lang/Error'],
     ['java/lang/AssertionError', 'java/lang/Error'],
     ['java/lang/NoClassDefFoundError', 'java/lang/Error'],

@@ -2,6 +2,7 @@
 // Zero Node-only imports, zero process.* references.
 
 import { JarArchive, isLibraryPackage } from './zip/jar-reader.js';
+import { analyzeJarForRuntime } from './zip/jar-analyzer.js';
 import { parseClassFile, disassembleClass } from './jvm/classfile.js';
 import { Jvm } from './jvm/vm.js';
 import { registerStdlib } from './jvm/stdlib/index.js';
@@ -14,6 +15,7 @@ import { parseKeyValueLines } from './config-bundle.js';
 
 export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined, postRaw = null } = {}) {
   let jar = null;
+  let lastJarAnalysis = null;
   let vm = null;
   let runtime = null;
   let codeSvc = null;
@@ -74,11 +76,19 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined,
     jar = new JarArchive(bytes, fileName);
     codeSvc = createCodeService({ jar });
     const summary = jar.summary();
+    const jarAnalysis = analyzeJarForRuntime(jar, fileName);
+    lastJarAnalysis = jarAnalysis;
     return {
       jarSummary: summary,
+      jarAnalysis,
       fileName,
       inspectionOnly: true,
     };
+  }
+
+  function analyzeJar({ bytes, fileName = 'app.jar' }) {
+    const analysis = analyzeJarForRuntime(bytes, fileName);
+    return analysis;
   }
 
   async function loadAndRun({ bytes, fileName = 'app.jar', config = {}, debugAttach: attachOpts = null, breakpoints = null }) {
@@ -90,8 +100,10 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined,
     onEvent({ type: 'progress', phase: 'reading', value: 0.1, detail: `Indexing JAR archive (${fileName})…` });
     jar = new JarArchive(bytes, fileName);
     const summary = jar.summary();
+    const jarAnalysis = analyzeJarForRuntime(jar, fileName);
+    lastJarAnalysis = jarAnalysis;
     const tRead = Math.round(performance.now() - t0);
-    onEvent({ type: 'trace', at: Date.now(), message: `JAR opened: ${fileName} (${summary.totalClasses} classes, ${summary.appClassesCount} app classes, Main-Class=${summary.mainClass || 'auto'}) in ${tRead}ms` });
+    onEvent({ type: 'trace', at: Date.now(), message: `JAR opened: ${fileName} (${summary.totalClasses} classes, ${summary.appClassesCount} app classes, Main-Class=${summary.mainClass || 'auto'}, Java ${jarAnalysis.requiredJavaMajor ?? '?'}) in ${tRead}ms` });
 
     onEvent({ type: 'progress', phase: 'vm', value: 0.35, detail: 'Initializing JVM & JDK 21 standard library…' });
     applyConfigToPolicy(currentConfig);
@@ -164,6 +176,7 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined,
       engine: 'browser-js',
       javaVersion: vm.systemProperties.get('java.version') || '21.0.12-lab',
       jarSummary: summary,
+      jarAnalysis,
       appName: runtime.appName,
       port: runtime.port,
       profiles: runtime.profiles,
@@ -362,6 +375,7 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined,
       running: Boolean(runtime?.started),
       engine: 'browser-js',
       javaVersion: vm?.systemProperties?.get('java.version') || null,
+      jarAnalysis: lastJarAnalysis,
       appName: runtime?.appName || null,
       port: runtime?.port || 8080,
       memory: vm?.memoryStats() || null,
@@ -377,6 +391,7 @@ export function createEngineSession({ onEvent = () => {}, fetchImpl = undefined,
   return {
     loadAndRun,
     loadJarForInspection,
+    analyzeJar,
     handleRequest,
     updateConfig,
     updateClassMocks,
@@ -416,6 +431,9 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typ
           break;
         case 'loadJarForInspection':
           result = await session.loadJarForInspection(payload);
+          break;
+        case 'analyzeJar':
+          result = session.analyzeJar(payload);
           break;
         case 'handleRequest':
           result = await session.handleRequest(payload);

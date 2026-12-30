@@ -672,7 +672,10 @@ export class MicronautRuntime {
         'getPort()I': () => rt.port | 0,
         'getHost()Ljava/lang/String;': (vm) => vm.newString('127.0.0.1'),
         'getScheme()Ljava/lang/String;': (vm) => vm.newString('http'),
-        'getURL()Ljava/net/URL;': (vm) => vm.newObject('java/net/URI', `http://127.0.0.1:${rt.port}`),
+        'getURL()Ljava/net/URL;': (vm) => {
+          const href = `http://127.0.0.1:${rt.port}`;
+          return vm.newObject('java/net/URL', { href, protocol: 'http', host: '127.0.0.1', port: rt.port, path: '/', jarEntry: null });
+        },
         'getURI()Ljava/net/URI;': (vm) => vm.newObject('java/net/URI', `http://127.0.0.1:${rt.port}`),
         'getApplicationContext()Lio/micronaut/context/ApplicationContext;': () => ctxObj,
         'isRunning()Z': () => (rt.started ? 1 : 0),
