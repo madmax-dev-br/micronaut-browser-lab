@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // Compiles agent/src/**/*.java (with compile-only Micronaut interface stubs in agent/stubs/)
-// using .local-jdk's javac (or fallback JAVA_HOME / PATH javac) and packages
-// relay/assets/micronaut-lab-agent.jar with proper MANIFEST.MF agent attributes.
-// Zero third-party dependencies.
+// targeting Java 17 bytecode (--release 17) so relay/assets/micronaut-lab-agent.jar runs cleanly
+// on OpenJDK 17, 21, and 25+. Zero third-party dependencies.
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -16,7 +15,7 @@ import {
 } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inspectLocalJdk } from './download-jdk.mjs';
+import { DEFAULT_MAJOR, listLocalJdks } from './download-jdk.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const AGENT_DIR = resolve(REPO_ROOT, 'agent');
@@ -25,6 +24,8 @@ const SRC_DIR = resolve(AGENT_DIR, 'src');
 const RESOURCES_DIR = resolve(AGENT_DIR, 'resources');
 const BUILD_DIR = resolve(AGENT_DIR, 'build');
 const OUTPUT_JAR = resolve(REPO_ROOT, 'relay', 'assets', 'micronaut-lab-agent.jar');
+
+export const AGENT_TARGET_RELEASE = 17;
 
 function walkFiles(dir, ext = null) {
   const out = [];
@@ -47,21 +48,24 @@ function exeName(base) {
 }
 
 export function resolveJavaToolchain(jdkDir) {
-  const local = inspectLocalJdk(jdkDir);
-  if (local.available) {
-    const binDir = dirname(local.javacBin);
+  const localJdks = listLocalJdks(jdkDir).filter((j) => j.major >= AGENT_TARGET_RELEASE);
+  const preferredLocal = localJdks.find((j) => j.major === DEFAULT_MAJOR)
+    || (localJdks.length ? localJdks[localJdks.length - 1] : null);
+
+  if (preferredLocal) {
+    const binDir = dirname(preferredLocal.javacBin);
     const jarBin = join(binDir, exeName('jar'));
     return {
       source: 'local-jdk',
-      version: local.version,
-      major: local.major,
-      javaBin: local.javaBin,
-      javacBin: local.javacBin,
-      jarBin: existsSync(jarBin) ? jarBin : 'jar',
+      version: preferredLocal.version,
+      major: preferredLocal.major,
+      javaBin: preferredLocal.javaBin,
+      javacBin: preferredLocal.javacBin,
+      jarBin: existsSync(jarBin) ? jarBin : exeName('jar'),
     };
   }
 
-  // Fallback to JAVA_HOME then PATH
+  // Fallback to JAVA_HOME then PATH (any JDK 17+ can compile --release 17)
   const candidates = [];
   if (process.env.JAVA_HOME) {
     candidates.push({
@@ -82,7 +86,7 @@ export function resolveJavaToolchain(jdkDir) {
       const text = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
       const m = text.match(/(\d+)(?:\.(\d+))?/);
       const major = m ? parseInt(m[1], 10) : 0;
-      if (major >= 21) {
+      if (major >= AGENT_TARGET_RELEASE) {
         return {
           source: 'system',
           version: text.replace(/^javac\s+/i, '').split('\n')[0],
@@ -95,7 +99,9 @@ export function resolveJavaToolchain(jdkDir) {
     }
   }
 
-  throw new Error('No JDK 21+ javac found in .local-jdk/, JAVA_HOME, or PATH. Run `node scripts/download-jdk.mjs` first.');
+  throw new Error(
+    `No JDK ${AGENT_TARGET_RELEASE}+ javac found in .local-jdk/, JAVA_HOME, or PATH. Run \`node scripts/download-jdk.mjs\` first.`
+  );
 }
 
 export function buildAgent({
@@ -120,11 +126,12 @@ export function buildAgent({
   // Use relative paths from AGENT_DIR so no local machine home-directory paths are embedded in class debug info.
   const relStubs = stubFiles.map((f) => relative(AGENT_DIR, f));
   const relSrc = srcFiles.map((f) => relative(AGENT_DIR, f));
+  const releaseStr = String(AGENT_TARGET_RELEASE);
 
   if (relStubs.length > 0) {
     execFileSync(
       toolchain.javacBin,
-      ['--release', '21', '-g:none', '-d', relative(AGENT_DIR, stubsOut), ...relStubs],
+      ['--release', releaseStr, '-g:none', '-d', relative(AGENT_DIR, stubsOut), ...relStubs],
       { cwd: AGENT_DIR, stdio: quiet ? 'pipe' : 'inherit' }
     );
   }
@@ -133,7 +140,7 @@ export function buildAgent({
   execFileSync(
     toolchain.javacBin,
     [
-      '--release', '21',
+      '--release', releaseStr,
       '-g:lines,source,vars',
       '-parameters',
       ...cpArgs,
@@ -175,9 +182,11 @@ export function buildAgent({
     outputJar,
     sizeBytes,
     sourceCount: srcFiles.length,
+    targetRelease: AGENT_TARGET_RELEASE,
     toolchain: {
       source: toolchain.source,
       version: toolchain.version,
+      major: toolchain.major,
     },
   };
 }
@@ -187,12 +196,14 @@ if (isMain) {
   const args = process.argv.slice(2);
   const json = args.includes('--json');
   const quiet = json || args.includes('--quiet');
+  const outIdx = args.indexOf('--out');
+  const outputJar = (outIdx >= 0 && args[outIdx + 1]) ? resolve(args[outIdx + 1]) : OUTPUT_JAR;
   try {
-    const res = buildAgent({ quiet });
+    const res = buildAgent({ outputJar, quiet });
     if (json) {
       console.log(JSON.stringify(res, null, 2));
     } else {
-      console.log(`Built ${relative(REPO_ROOT, res.outputJar)} (${res.sizeBytes} bytes, ${res.sourceCount} sources, javac ${res.toolchain.version} via ${res.toolchain.source})`);
+      console.log(`Built ${relative(REPO_ROOT, res.outputJar)} (${res.sizeBytes} bytes, ${res.sourceCount} sources, --release ${res.targetRelease}, javac ${res.toolchain.version} via ${res.toolchain.source})`);
     }
   } catch (err) {
     if (json) console.log(JSON.stringify({ ok: false, error: err.message }));

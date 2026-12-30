@@ -402,7 +402,7 @@ public final class DynamicMockFactory {
     public static Map<String, byte[]> compileJavaSource(String fqcn, String sourceCode, ClassLoader referenceLoader) throws Exception {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
-            throw new IllegalStateException("JDK JavaCompiler (ToolProvider.getSystemJavaCompiler) is unavailable. Run with a full OpenJDK 21 JDK (not a JRE).");
+            throw new IllegalStateException("JDK JavaCompiler (ToolProvider.getSystemJavaCompiler) is unavailable. Run with a full OpenJDK JDK (not a JRE).");
         }
 
         DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();

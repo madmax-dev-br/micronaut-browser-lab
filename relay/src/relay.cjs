@@ -1,17 +1,18 @@
 #!/usr/bin/env node
 'use strict';
-// Micronaut Browser Lab Relay: local companion service on 127.0.0.1:8788 (modeled on apk-lab-relay).
+// Micronaut Browser Lab Relay: local companion service on 127.0.0.1:8788.
 //
 // 1. Inbound Service Bridge (ws://127.0.0.1:8788/service):
 //    While a Micronaut Browser Lab page has a JAR running in the Web Worker, exposes its Micronaut HTTP service
 //    directly on this machine at http://127.0.0.1:<servicePort>.
-// 2. Local OpenJDK 21 Engine (ws://127.0.0.1:8788/local-java + /local-java/*):
-//    Manages project-local OpenJDK 21 (.local-jdk/), executes Micronaut JARs locally with our DI mocking &
-//    introspection agent + JDWP debugger, and exposes the service on 127.0.0.1:<servicePort> via an HTTP tap proxy.
+// 2. Local OpenJDK LTS Engine (ws://127.0.0.1:8788/local-java + /local-java/*):
+//    Manages multi-version project-local OpenJDK LTS runtimes (17 / 21 / 25 in .local-jdk/jdk-<major>/),
+//    analyzes uploaded JARs (classfile major, fat/thin, ServiceLoader), executes JARs locally with our
+//    DI mocking & introspection agent + JDWP debugger, and exposes the service on 127.0.0.1:<servicePort>.
 // 3. Outbound CORS-free HTTP Relay (http://127.0.0.1:8788/?url=...):
 //    Lets outbound HttpClient calls made by the Micronaut JAR reach any server without browser CORS errors.
 // 4. Status Page (http://127.0.0.1:8788/):
-//    Live dashboard showing the exposed machine URL, local Java runtime status, routes, and recent requests.
+//    Live dashboard showing the exposed machine URL, local Java runtime versions, routes, and recent requests.
 //
 // Security: listens on 127.0.0.1 only, enforces an explicit Origin allowlist on HTTP and WebSocket upgrades,
 // protects the status page against DNS rebinding, and stores no request/response payloads on disk.
@@ -23,12 +24,13 @@ const { createServiceBridge, wsFrame, wsDecoder } = require('./service-bridge.cj
 const { createJdkManager } = require('./jdk-manager.cjs');
 const { createJavaRunner } = require('./java-runner.cjs');
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const RELAY_NAME = 'micronaut-lab-relay';
 const DEFAULT_PORT = 8788;
 const DEFAULT_SERVICE_PORT = 8080;
 const RECENT_LIMIT = 50;
 const MAX_BODY = 32 * 1024 * 1024;
+const MAX_JSON_BODY = 64 * 1024;
 const MAX_JAR_UPLOAD_BYTES = 256 * 1024 * 1024;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -51,6 +53,48 @@ const RESPONSE_DROP = new Set(['transfer-encoding', 'connection', 'keep-alive', 
 
 function acceptKey(secKey) {
   return createHash('sha1').update(secKey + WS_GUID).digest('base64');
+}
+
+function safeDecodeHeader(raw, fallback = 'app.jar') {
+  if (!raw) return fallback;
+  try { return decodeURIComponent(String(raw)); } catch { return String(raw); }
+}
+
+function readRequestBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    let tooBig = false;
+    req.on('data', (c) => {
+      if (tooBig) return;
+      total += c.length;
+      if (total > maxBytes) {
+        tooBig = true;
+        chunks.length = 0;
+        if (!settled) {
+          settled = true;
+          const err = new Error(`Request body exceeds ${maxBytes} byte limit`);
+          err.statusCode = 413;
+          reject(err);
+        }
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (!settled) {
+        settled = true;
+        resolve(chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0));
+      }
+    });
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+  });
 }
 
 function statusPageHtml({ port }) {
@@ -93,13 +137,13 @@ function statusPageHtml({ port }) {
       <div id="svc-info"><p class="muted">Open Micronaut Browser Lab and run a JAR. This relay will bind the local HTTP port automatically.</p></div>
     </section>
     <section class="card">
-      <h2>Local Java (OpenJDK 21 + JDWP)</h2>
-      <div id="java-info"><p class="muted">Checking local OpenJDK 21…</p></div>
+      <h2>Local Java (OpenJDK 17 / 21 / 25 + JDWP)</h2>
+      <div id="java-info"><p class="muted">Checking local OpenJDK runtimes…</p></div>
     </section>
     <section class="card">
       <h2>Relay Control Address</h2>
       <div class="url" style="color:var(--ink)">http://127.0.0.1:${port}</div>
-      <p class="muted" style="margin:8px 0 0">Listening on loopback only. Allowed browser lab origins can expose services on this machine, run local OpenJDK 21 + JDWP, and relay outbound HTTP without CORS.</p>
+      <p class="muted" style="margin:8px 0 0">Listening on loopback only. Allowed browser lab origins can expose services on this machine, run local OpenJDK + JDWP, and relay outbound HTTP without CORS.</p>
     </section>
   </div>
   <section class="card" style="margin-bottom:16px">
@@ -124,11 +168,11 @@ async function refresh() {
     const pill = document.getElementById('bridge-pill');
 
     const activeSvc = (ljSess && ljSess.running)
-      ? { serviceUrl: ljSess.serviceUrl, appName: ljSess.appName, routes: ljSess.routes || [], mode: 'Local Java' }
+      ? { serviceUrl: ljSess.serviceUrl, appName: ljSess.appName, routes: ljSess.routes || [], mode: 'Local Java ' + (ljSess.javaMajor || '') }
       : (b.active ? { serviceUrl: b.serviceUrl, appName: b.appName, routes: b.routes || [], mode: 'Browser VM' } : null);
 
     if (activeSvc) {
-      pill.textContent = activeSvc.mode + ' · ' + activeSvc.serviceUrl;
+      pill.textContent = activeSvc.mode.trim() + ' · ' + activeSvc.serviceUrl;
       pill.className = 'pill ok';
       const firstGet = (activeSvc.routes || []).find(r => r.httpMethod === 'GET' && !r.uri.includes('{'));
       const samplePath = firstGet ? firstGet.uri : '/health';
@@ -148,10 +192,13 @@ async function refresh() {
     }
 
     const javaEl = document.getElementById('java-info');
+    const installedList = Array.isArray(lj.installedVersions) ? lj.installedVersions : [];
+    const installedText = installedList.map(v => 'Java ' + v.major + ' (' + v.source + ')').join(', ');
     if (lj.downloading) {
-      javaEl.innerHTML = '<div class="url" style="color:var(--amber)">Downloading… ' + Math.round((lj.progress || 0) * 100) + '%</div><p class="muted">' + esc(lj.detail || '') + '</p>';
+      const dlVer = lj.downloadingVersion ? 'Java ' + lj.downloadingVersion + ' ' : '';
+      javaEl.innerHTML = '<div class="url" style="color:var(--amber)">Downloading ' + esc(dlVer) + Math.round((lj.progress || 0) * 100) + '%</div><p class="muted">' + esc(lj.detail || '') + '</p>';
     } else if (lj.available) {
-      javaEl.innerHTML = '<div class="url">OpenJDK ' + esc(lj.version || '21') + '</div><p class="muted">Source: <b>' + esc(lj.source) + '</b> · Agent: ' + (lj.agentReady ? 'ready' : 'will build on start') + '</p>';
+      javaEl.innerHTML = '<div class="url">OpenJDK ' + esc(lj.version || '21') + '</div><p class="muted">Installed: <b>' + esc(installedText || lj.source) + '</b> · Agent: ' + (lj.agentReady ? 'ready' : 'will build on start') + '</p>';
     } else {
       javaEl.innerHTML = '<p class="muted">Not installed. Click <b>Download local Java</b> in the lab UI or run <code>node scripts/download-jdk.mjs</code>.</p>';
     }
@@ -296,14 +343,21 @@ function createRelay({
       available: st.available,
       localInstalled: st.localInstalled,
       downloading: st.downloading,
+      downloadingVersion: st.downloadingVersion ?? null,
       progress: st.progress,
       detail: st.detail,
       version: st.version,
+      major: st.major || 0,
       source: st.source,
+      javaBin: st.javaBin || null,
+      javacBin: st.javacBin || null,
       agentReady: st.agentReady,
       running: javaRunner.isRunning(),
       error: st.error || null,
       session: javaRunner.getSessionInfo(),
+      defaultMajor: st.defaultMajor ?? 21,
+      supportedMajors: Array.isArray(st.supportedMajors) ? st.supportedMajors : [17, 21, 25],
+      installedVersions: Array.isArray(st.installedVersions) ? st.installedVersions : [],
     };
   }
 
@@ -382,6 +436,8 @@ function createRelay({
           config: msg.config || {},
           debugAttach: Boolean(msg.debugAttach),
           breakpoints: Array.isArray(msg.breakpoints) ? msg.breakpoints : [],
+          javaMajor: msg.javaMajor ?? null,
+          autoDownload: Boolean(msg.autoDownload),
           onEvent: (ev) => {
             if (activeLocalJavaWs === wsSess) wsSess.sendJson(ev);
           },
@@ -486,7 +542,14 @@ function createRelay({
     res.setHeader('Access-Control-Expose-Headers', '*');
   };
 
-  const server = http.createServer((req, res) => {
+  const sendJson = (res, statusCode, obj) => {
+    res.statusCode = statusCode;
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(obj));
+  };
+
+  const server = http.createServer(async (req, res) => {
     const origin = req.headers.origin || '';
     const url = new URL(req.url || '/', 'http://relay.invalid');
 
@@ -534,82 +597,103 @@ function createRelay({
     setCors(origin, res);
 
     if (url.pathname === '/hello') {
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('Content-Type', 'application/json');
       const lj = localJavaStatus();
-      return res.end(JSON.stringify({
+      return sendJson(res, 200, {
         relay: RELAY_NAME,
         version: VERSION,
-        features: ['outbound-http', 'service-bridge', 'local-java'],
+        features: ['outbound-http', 'service-bridge', 'local-java', 'local-java-multi-version', 'jar-inspect'],
         defaultServicePort,
         bridge: bridge.status(),
-        localJava: {
-          available: lj.available,
-          localInstalled: lj.localInstalled,
-          downloading: lj.downloading,
-          progress: lj.progress,
-          detail: lj.detail,
-          version: lj.version,
-          source: lj.source,
-          agentReady: lj.agentReady,
-          running: lj.running,
-          session: lj.session,
-        },
-      }));
+        localJava: lj,
+      });
     }
 
     if (url.pathname === '/local-java/status' && req.method === 'GET') {
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('Content-Type', 'application/json');
-      return res.end(JSON.stringify(localJavaStatus()));
+      return sendJson(res, 200, localJavaStatus());
     }
 
     if (url.pathname === '/local-java/download' && req.method === 'POST') {
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('Content-Type', 'application/json');
-      const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
-      jdkManager.startDownload({ force });
-      return res.end(JSON.stringify({ ok: true, status: localJavaStatus() }));
+      let body = {};
+      try {
+        const raw = await readRequestBody(req, MAX_JSON_BODY);
+        if (raw.length > 0) {
+          const parsed = JSON.parse(raw.toString('utf8'));
+          if (parsed && typeof parsed === 'object') body = parsed;
+        }
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: `Invalid JSON body: ${err.message}` });
+      }
+
+      const queryForce = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
+      const queryVersion = url.searchParams.get('version');
+      const force = body.force !== undefined ? Boolean(body.force) : queryForce;
+      const version = body.version !== undefined && body.version !== null
+        ? body.version
+        : (queryVersion !== null && queryVersion !== '' ? Number(queryVersion) : undefined);
+
+      try {
+        const result = jdkManager.startDownload({ version, force });
+        return sendJson(res, 200, {
+          ok: true,
+          version: result.version,
+          started: result.started,
+          status: localJavaStatus(),
+        });
+      } catch (err) {
+        const code = err.statusCode || 400;
+        return sendJson(res, code, {
+          ok: false,
+          error: err.message,
+          supportedMajors: err.supportedMajors || jdkManager.supportedMajors || [17, 21, 25],
+          status: localJavaStatus(),
+        });
+      }
+    }
+
+    if (url.pathname === '/local-java/inspect' && req.method === 'POST') {
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      if (ct.includes('application/json')) {
+        try {
+          const raw = await readRequestBody(req, MAX_JSON_BODY);
+          const parsed = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+          if (!parsed || !parsed.uploadId) {
+            return sendJson(res, 400, { ok: false, error: 'Missing uploadId in JSON body' });
+          }
+          const jarAnalysis = javaRunner.inspectUpload(String(parsed.uploadId));
+          if (!jarAnalysis) {
+            return sendJson(res, 404, { ok: false, error: `Upload '${parsed.uploadId}' not found` });
+          }
+          return sendJson(res, 200, { ok: true, jarAnalysis, localJava: localJavaStatus() });
+        } catch (err) {
+          return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+        }
+      }
+
+      const fileName = safeDecodeHeader(req.headers['x-file-name'], 'app.jar');
+      try {
+        const buf = await readRequestBody(req, MAX_JAR_UPLOAD_BYTES);
+        if (buf.length === 0) {
+          return sendJson(res, 400, { ok: false, error: 'Empty JAR body for inspection' });
+        }
+        const jarAnalysis = javaRunner.inspectBuffer(buf, fileName);
+        return sendJson(res, 200, { ok: true, jarAnalysis, localJava: localJavaStatus() });
+      } catch (err) {
+        return sendJson(res, err.statusCode || 500, { ok: false, error: err.message });
+      }
     }
 
     if (url.pathname === '/local-java/upload' && req.method === 'POST') {
-      const fileName = req.headers['x-file-name'] ? decodeURIComponent(String(req.headers['x-file-name'])) : 'app.jar';
-      const chunks = [];
-      let total = 0;
-      let tooBig = false;
-      req.on('data', (c) => {
-        total += c.length;
-        if (total > MAX_JAR_UPLOAD_BYTES) {
-          tooBig = true;
-          req.destroy();
-          return;
+      const fileName = safeDecodeHeader(req.headers['x-file-name'], 'app.jar');
+      try {
+        const buf = await readRequestBody(req, MAX_JAR_UPLOAD_BYTES);
+        if (buf.length === 0) {
+          return sendJson(res, 400, { ok: false, error: 'Empty JAR upload body' });
         }
-        chunks.push(c);
-      });
-      req.on('end', () => {
-        if (tooBig) {
-          res.statusCode = 413;
-          res.setHeader('Content-Type', 'application/json');
-          return res.end(JSON.stringify({ ok: false, error: 'JAR upload exceeds 256 MiB limit' }));
-        }
-        if (total === 0) {
-          res.statusCode = 400;
-          res.setHeader('Content-Type', 'application/json');
-          return res.end(JSON.stringify({ ok: false, error: 'Empty JAR upload body' }));
-        }
-        try {
-          const buf = Buffer.concat(chunks);
-          const info = javaRunner.storeUpload(buf, fileName);
-          res.setHeader('Cache-Control', 'no-store');
-          res.setHeader('Content-Type', 'application/json');
-          return res.end(JSON.stringify({ ok: true, ...info }));
-        } catch (err) {
-          res.statusCode = 500;
-          res.setHeader('Content-Type', 'application/json');
-          return res.end(JSON.stringify({ ok: false, error: err.message }));
-        }
-      });
-      return;
+        const info = javaRunner.storeUpload(buf, fileName);
+        return sendJson(res, 200, { ok: true, ...info });
+      } catch (err) {
+        return sendJson(res, err.statusCode || 500, { ok: false, error: err.message });
+      }
     }
 
     if (url.pathname === '/' && url.searchParams.has('url')) {
@@ -690,10 +774,13 @@ if (require.main === module) {
   server.listen(opts.port, '127.0.0.1', () => {
     const addr = server.address();
     const lj = server.jdkManager.getStatus();
+    const installedSummary = lj.installedVersions && lj.installedVersions.length
+      ? lj.installedVersions.map((v) => `OpenJDK ${v.major} (${v.version}, ${v.source})`).join(', ')
+      : 'not installed';
     console.log(`[${RELAY_NAME} v${VERSION}]`);
     console.log(`  Status page:    http://127.0.0.1:${addr.port}/`);
     console.log(`  Service bridge: ws://127.0.0.1:${addr.port}/service (default exposed port :${opts.defaultServicePort})`);
-    console.log(`  Local Java:     ws://127.0.0.1:${addr.port}/local-java (${lj.available ? `OpenJDK ${lj.version} via ${lj.source}` : 'not installed'})`);
+    console.log(`  Local Java:     ws://127.0.0.1:${addr.port}/local-java (${installedSummary})`);
     console.log(`  Waiting for Micronaut Browser Lab page…`);
   });
   const shutdown = () => {
