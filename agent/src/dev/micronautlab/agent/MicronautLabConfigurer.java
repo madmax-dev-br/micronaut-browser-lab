@@ -40,6 +40,10 @@ public final class MicronautLabConfigurer implements ApplicationContextConfigure
     @SuppressWarnings({"unchecked", "rawtypes"})
     public void configure(ApplicationContextBuilder builder) {
         if (!listenersRegistered.compareAndSet(false, true)) return;
+        AgentControlClient client = AgentControlClient.get();
+        if (client != null) {
+            client.sendMicronautDetected();
+        }
 
         // 1. BeanCreatedEventListener<Object> for 'spy' mode and methodOverrides
         RuntimeBeanDefinition<BeanCreatedEventListener> createdListenerDef =
@@ -92,6 +96,10 @@ public final class MicronautLabConfigurer implements ApplicationContextConfigure
     @Override
     public void configure(ApplicationContext context) {
         this.activeContext = context;
+        AgentControlClient client = AgentControlClient.get();
+        if (client != null) {
+            client.sendMicronautDetected();
+        }
         if (replacementsRegistered.compareAndSet(false, true)) {
             registerStubAndSourceReplacements(null, context, context.getClassLoader());
         } else {

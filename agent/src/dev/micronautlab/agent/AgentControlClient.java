@@ -52,6 +52,7 @@ public final class AgentControlClient {
             hello.put("pid", ProcessHandle.current().pid());
             hello.put("javaVersion", System.getProperty("java.version", ""));
             hello.put("javaVendor", System.getProperty("java.vendor", ""));
+            hello.put("memory", MicronautIntrospector.collectMemoryStats());
             send(hello);
 
             Thread readerThread = new Thread(this::readLoop, "mlab-agent-control");
@@ -153,6 +154,12 @@ public final class AgentControlClient {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("t", "error");
         m.put("error", err);
+        send(m);
+    }
+
+    public void sendMicronautDetected() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("t", "micronaut_detected");
         send(m);
     }
 

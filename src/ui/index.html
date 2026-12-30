@@ -36,7 +36,7 @@
           <label id="drop-zone" class="drop-zone" for="jar-file">
             <strong>Drop a .jar here</strong>
             <span>or <u>choose a file</u></span>
-            <small>Accepts real Micronaut 4 shadow/fat JARs and thin application JARs (Java 8–21 bytecode). Runs locally on OpenJDK 21 or inside this browser's Web Worker.</small>
+            <small>Accepts real Micronaut 4 shadow/fat JARs and thin application JARs (Java 8–25 bytecode). Automatically picks &amp; downloads the matching Local OpenJDK runner (17/21/25) or runs inside this browser's Web Worker.</small>
           </label>
           <input id="jar-file" type="file" accept=".jar,application/java-archive" class="visually-hidden">
           <div class="demo-row">
@@ -109,21 +109,35 @@
                   <div class="cp-item cp-stack" data-keywords="engine runtime local java openjdk browser js vm">
                     <label for="exec-engine">Execution engine</label>
                     <select id="exec-engine">
-                      <option value="auto" selected>Auto (Local Java when available)</option>
-                      <option value="local-java">Local Java (OpenJDK 21)</option>
+                      <option value="auto" selected>Auto (JAR-aware: matching Local Java or Browser VM)</option>
+                      <option value="local-java">Local Java (OpenJDK 17 / 21 / 25)</option>
                       <option value="browser-js">Browser JS VM</option>
                     </select>
                   </div>
 
-                  <div id="local-java-panel" class="local-java-panel" data-keywords="local java openjdk jdk download install status">
+                  <div id="local-java-panel" class="local-java-panel" data-keywords="local java openjdk jdk download install status serviceloader bytecode version 17 21 25">
                     <div class="local-java-head">
-                      <strong>Local OpenJDK 21 (<code>.local-jdk</code>)</strong>
+                      <strong>Local Java Runners (<code>.local-jdk</code>)</strong>
                       <span id="local-java-badge" class="local-java-badge">checking…</span>
                     </div>
-                    <p id="local-java-status" class="cp-note" style="margin:0">Checking local relay for OpenJDK 21…</p>
+                    <div id="local-java-versions" class="local-java-versions" hidden></div>
+                    <div id="jar-req-box" class="jar-req-box" hidden>
+                      <div class="jar-req-head">
+                        <span class="jar-req-title">Detected JAR requirements</span>
+                        <span id="jar-req-engine" class="jar-req-pill">auto</span>
+                      </div>
+                      <div id="jar-req-tags" class="jar-req-tags"></div>
+                      <p id="jar-req-detail" class="cp-note" style="margin:0"></p>
+                    </div>
+                    <p id="local-java-status" class="cp-note" style="margin:0">Checking local relay for OpenJDK runners…</p>
                     <progress id="local-java-progress" class="local-java-progress" max="1" value="0" hidden></progress>
-                    <div class="cp-row" style="margin-top:2px">
-                      <button id="btn-download-jdk" class="cp-button primary sm" type="button" disabled>Download local Java</button>
+                    <div class="cp-row local-java-actions" style="margin-top:2px">
+                      <select id="jdk-download-version" class="jdk-version-select" aria-label="OpenJDK major version to download">
+                        <option value="21" selected>Java 21 (LTS)</option>
+                        <option value="25">Java 25 (LTS)</option>
+                        <option value="17">Java 17 (LTS)</option>
+                      </select>
+                      <button id="btn-download-jdk" class="cp-button primary sm" type="button" disabled>Download Java 21</button>
                       <button id="btn-check-jdk" class="cp-button sm" type="button">Refresh</button>
                     </div>
                   </div>
@@ -269,7 +283,7 @@
               <svg viewBox="0 0 32 32" width="28" height="28"><path d="M6.5 22.5V9.5L16 16l9.5-6.5v13h-3.4v-6.8L16 20l-6.1-4.3v6.8H6.5z" fill="var(--run)"/></svg>
             </div>
             <h2>Your Micronaut service starts here.</h2>
-            <p>Drop a real Micronaut 4 <code>.jar</code> or run a built-in example. Run it on local OpenJDK 21 (with JDWP debugging &amp; DI class mocking) or inside the browser's Web Worker JVM, exposed live on <code>127.0.0.1:&lt;port&gt;</code>.</p>
+            <p>Drop a real Micronaut 4 <code>.jar</code> or run a built-in example. Automatically analyzes the JAR and runs it on the matching local OpenJDK runner (17/21/25, with JDWP debugging &amp; DI class mocking) or inside the browser's Web Worker JVM, exposed live on <code>127.0.0.1:&lt;port&gt;</code>.</p>
             <div class="cp-row">
               <button id="empty-demo-btn" class="cp-button primary" type="button">Run Micronaut Tasks Demo</button>
               <button id="empty-calc-btn" class="cp-button" type="button">Run Calculator Demo</button>
@@ -359,8 +373,10 @@
             <p id="error-message"></p>
             <pre id="error-detail" hidden></pre>
             <div class="cp-row" style="margin-top:14px">
+              <button id="error-retry-local-java" class="cp-button primary" type="button" hidden>Run on Local Java</button>
+              <button id="error-copy-relay" class="cp-button primary" type="button" hidden>Copy "make start"</button>
               <button id="error-close" class="cp-button" type="button">Close</button>
-              <button id="error-copy" class="cp-button primary" type="button">Copy diagnostics</button>
+              <button id="error-copy" class="cp-button" type="button">Copy diagnostics</button>
               <button id="error-summary" class="cp-button" type="button">Show summary</button>
             </div>
           </div>

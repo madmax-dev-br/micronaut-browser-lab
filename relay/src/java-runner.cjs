@@ -1,9 +1,10 @@
 'use strict';
 // Local Java Runner for Micronaut Browser Lab Relay.
-// Spawns a Micronaut JAR on local OpenJDK 21 with:
+// Inspects JAR bytecode & runtime requirements, selects or auto-downloads the matching OpenJDK LTS (17 / 21 / 25),
+// spawns the JAR with:
 //   -javaagent:relay/assets/micronaut-lab-agent.jar (DI mocking + runtime introspection + outbound hook)
 //   -agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:<jdwpPort>
-// Runs an in-memory HTTP tap proxy on 127.0.0.1:<servicePort> forwarding to Micronaut's internal loopback port.
+// Runs an in-memory HTTP tap proxy on 127.0.0.1:<servicePort> forwarding to the app's internal loopback port.
 // Security: loopback-only (127.0.0.1), uploaded JARs stored only in private ephemeral temp dir deleted immediately
 // on stop/exit, zero HTTP request/response payloads persisted on disk.
 
@@ -19,12 +20,38 @@ const { JdwpClient } = require('./jdwp-client.cjs');
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const RECENT_LIMIT = 50;
+const MAX_REPORTED_SERVICE_FILES = 60;
 
 const LIBRARY_PREFIXES = [
   'io/micronaut/', 'io/netty/', 'com/fasterxml/', 'org/slf4j/', 'ch/qos/',
   'reactor/', 'org/reactivestreams/', 'jakarta/', 'javax/', 'java/', 'sun/',
   'jdk/', 'org/yaml/', 'org/apache/', 'kotlin/', 'META-INF/',
 ];
+
+const NOTABLE_API_MATCHERS = [
+  { id: 'java.util.ServiceLoader', prefix: 'java/util/ServiceLoader', isServiceLoader: true },
+  { id: 'io.micronaut.core.io.service.SoftServiceLoader', prefix: 'io/micronaut/core/io/service/SoftServiceLoader', isServiceLoader: true },
+  { id: 'java.sql', prefix: 'java/sql/' },
+  { id: 'java.nio.channels', prefix: 'java/nio/channels/' },
+  { id: 'java.lang.reflect.Proxy', prefix: 'java/lang/reflect/Proxy' },
+  { id: 'javax.net.ssl', prefix: 'javax/net/ssl/' },
+];
+
+function classMajorToJavaRelease(major) {
+  const m = Number(major);
+  if (!Number.isFinite(m) || m < 45) return null;
+  return m - 44;
+}
+
+function recommendJavaMajor(maxMajorOrRelease) {
+  if (maxMajorOrRelease === null || maxMajorOrRelease === undefined) return 21;
+  const n = Number(maxMajorOrRelease);
+  if (!Number.isFinite(n) || n <= 0) return 21;
+  const release = n >= 45 ? (n - 44) : n;
+  if (release <= 21) return 21;
+  if (release <= 25) return 25;
+  return release;
+}
 
 function parseKeyValueLines(text) {
   const out = {};
@@ -48,17 +75,21 @@ function getFreeLoopbackPort() {
   });
 }
 
+function isTcpPortOpen(host, port) {
+  return new Promise((resolve) => {
+    const sock = net.connect(port, host);
+    sock.once('connect', () => { sock.destroy(); resolve(true); });
+    sock.once('error', () => { sock.destroy(); resolve(false); });
+  });
+}
+
 async function waitForTcpPort(host, port, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const ok = await new Promise((resolve) => {
-      const sock = net.connect(port, host);
-      sock.once('connect', () => { sock.destroy(); resolve(true); });
-      sock.once('error', () => { sock.destroy(); resolve(false); });
-    });
-    if (ok) return;
+    if (await isTcpPortOpen(host, port)) return true;
     await new Promise((r) => setTimeout(r, 50));
   }
+  return false;
 }
 
 function listenWithFallback(server, preferredPort, { strictPort = false, maxAttempts = 20 } = {}) {
@@ -86,8 +117,161 @@ function listenWithFallback(server, preferredPort, { strictPort = false, maxAtte
   });
 }
 
-// Lightweight zero-dep ZIP central directory reader for JAR summary
-function inspectJarBuffer(buf, fileName) {
+// Parse classfile constant-pool UTF-8 entries to detect API references cleanly without false positives.
+function scanClassConstantPool(data, detectedApisSet) {
+  let foundServiceLoader = false;
+  if (!data || data.length < 10 || data.readUInt32BE(0) !== 0xcafebabe) return foundServiceLoader;
+  const cpCount = data.readUInt16BE(8);
+  let off = 10;
+  for (let idx = 1; idx < cpCount && off < data.length; idx++) {
+    const tag = data[off++];
+    switch (tag) {
+      case 1: { // CONSTANT_Utf8
+        if (off + 2 > data.length) return foundServiceLoader;
+        const len = data.readUInt16BE(off);
+        off += 2;
+        if (off + len > data.length) return foundServiceLoader;
+        if (len >= 9 && len <= 256) {
+          const s = data.subarray(off, off + len).toString('utf8');
+          for (const m of NOTABLE_API_MATCHERS) {
+            if (s.includes(m.prefix)) {
+              detectedApisSet.add(m.id);
+              if (m.isServiceLoader) foundServiceLoader = true;
+            }
+          }
+        }
+        off += len;
+        break;
+      }
+      case 3: // Integer
+      case 4: // Float
+      case 9: // Fieldref
+      case 10: // Methodref
+      case 11: // InterfaceMethodref
+      case 12: // NameAndType
+      case 17: // Dynamic
+      case 18: // InvokeDynamic
+        off += 4;
+        break;
+      case 5: // Long
+      case 6: // Double
+        off += 8;
+        idx++; // occupies 2 constant pool slots
+        break;
+      case 7: // Class
+      case 8: // String
+      case 16: // MethodType
+      case 19: // Module
+      case 20: // Package
+        off += 2;
+        break;
+      case 15: // MethodHandle
+        off += 3;
+        break;
+      default:
+        return foundServiceLoader;
+    }
+  }
+  return foundServiceLoader;
+}
+
+function inflateEntry(buf, localOff, compSize, method) {
+  if (localOff + 30 > buf.length) return null;
+  if (buf.readUInt32LE(localOff) !== 0x04034b50) return null;
+  const lNameLen = buf.readUInt16LE(localOff + 26);
+  const lExtraLen = buf.readUInt16LE(localOff + 28);
+  const dataStart = localOff + 30 + lNameLen + lExtraLen;
+  if (dataStart + compSize > buf.length) return null;
+  const raw = buf.subarray(dataStart, dataStart + compSize);
+  if (method === 0) return raw;
+  if (method === 8) return zlib.inflateRawSync(raw);
+  return null;
+}
+
+function parseManifestMainClass(manifestText) {
+  // Unfold JAR manifest continuation lines (CRLF/LF followed by single space)
+  const unfolded = String(manifestText || '').replace(/\r?\n /g, '');
+  const m = unfolded.match(/^Main-Class:\s*(.+)$/m);
+  return m ? m[1].trim() : null;
+}
+
+function countServiceProviders(serviceText) {
+  let count = 0;
+  for (const rawLine of String(serviceText || '').split(/\r?\n/)) {
+    const hash = rawLine.indexOf('#');
+    const clean = (hash >= 0 ? rawLine.slice(0, hash) : rawLine).trim();
+    if (clean.length > 0) count++;
+  }
+  return count;
+}
+
+function enrichAnalysisWithJdk(analysis, jdkManager) {
+  if (!jdkManager || typeof jdkManager.resolveMatchingRuntime !== 'function') {
+    return {
+      ...analysis,
+      jdkReadyForJar: false,
+      needsDownload: false,
+      downloadMajor: null,
+      selectedJdk: null,
+    };
+  }
+  const minMajor = analysis.requiredJavaMajor || 17;
+  const preferredMajor = analysis.recommendedJavaMajor || 21;
+  const matched = jdkManager.resolveMatchingRuntime({ minMajor, preferredMajor, forceRefresh: false });
+  const jdkReadyForJar = Boolean(matched);
+  const needsDownload = !jdkReadyForJar;
+  const downloadMajor = needsDownload
+    ? jdkManager.recommendDownloadMajor({ minMajor, preferredMajor })
+    : null;
+  const selectedJdk = matched
+    ? {
+        major: matched.major,
+        version: matched.version,
+        source: matched.source,
+        localInstalled: matched.source === 'local-jdk',
+      }
+    : null;
+  return {
+    ...analysis,
+    jdkReadyForJar,
+    needsDownload,
+    downloadMajor,
+    selectedJdk,
+  };
+}
+
+// Comprehensive zero-dep ZIP central directory & bytecode analyzer for JAR runtime requirements.
+function inspectJarBuffer(buf, fileName = 'app.jar', { jdkManager = null } = {}) {
+  const emptyAnalysis = () => enrichAnalysisWithJdk({
+    fileName,
+    sizeBytes: buf.length,
+    totalClasses: 0,
+    appClassesCount: 0,
+    mainClass: null,
+    hasMainClass: false,
+    hasMicronautRuntime: false,
+    hasNetty: false,
+    isFatJar: false,
+    minClassMajor: null,
+    maxClassMajor: null,
+    javaRelease: null,
+    requiredJavaMajor: null,
+    recommendedJavaMajor: 21,
+    hasServiceLoader: false,
+    usesServiceLoaderBytecode: false,
+    appUsesServiceLoader: false,
+    serviceFiles: [],
+    serviceFilesCount: 0,
+    serviceProvidersCount: 0,
+    detectedApis: [],
+    multiReleaseVersions: [],
+    recommendedEngine: 'browser-js',
+    reasons: ['Archive has no valid ZIP central directory or classes'],
+    localJavaReasons: [],
+    summary: `${fileName}: empty or invalid JAR archive`,
+  }, jdkManager);
+
+  if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
   let eocdOff = -1;
   const minOff = Math.max(0, buf.length - 65557);
   for (let i = buf.length - 22; i >= minOff; i--) {
@@ -96,14 +280,23 @@ function inspectJarBuffer(buf, fileName) {
       break;
     }
   }
-  if (eocdOff < 0) {
-    return { fileName, sizeBytes: buf.length, totalClasses: 0, appClassesCount: 0, mainClass: null };
-  }
+  if (eocdOff < 0) return emptyAnalysis();
+
   const cdCount = buf.readUInt16LE(eocdOff + 10);
   let cdOff = buf.readUInt32LE(eocdOff + 16);
+
   let totalClasses = 0;
   let appClassesCount = 0;
   let mainClass = null;
+  let hasMicronautRuntime = false;
+  let hasNetty = false;
+  let minClassMajor = null;
+  let maxClassMajor = null;
+  let usesServiceLoaderBytecode = false;
+  const serviceFilesAll = [];
+  let serviceProvidersCount = 0;
+  const detectedApisSet = new Set();
+  const multiReleaseSet = new Set();
 
   for (let i = 0; i < cdCount && cdOff + 46 <= buf.length; i++) {
     if (buf.readUInt32LE(cdOff) !== 0x02014b50) break;
@@ -116,28 +309,142 @@ function inspectJarBuffer(buf, fileName) {
     const name = buf.subarray(cdOff + 46, cdOff + 46 + nameLen).toString('utf8');
     cdOff += 46 + nameLen + extraLen + commentLen;
 
+    // Track multi-release JAR version folders separately so optional newer classes don't skew base requirements
+    if (name.startsWith('META-INF/versions/')) {
+      const m = name.match(/^META-INF\/versions\/(\d+)\//);
+      if (m) multiReleaseSet.add(parseInt(m[1], 10));
+      continue;
+    }
+
+    if (name === 'META-INF/MANIFEST.MF') {
+      try {
+        const data = inflateEntry(buf, localOff, compSize, method);
+        if (data) mainClass = parseManifestMainClass(data.toString('utf8'));
+      } catch { /* ignore malformed manifest */ }
+      continue;
+    }
+
+    if (name.startsWith('META-INF/services/') && !name.endsWith('/') && name.length > 'META-INF/services/'.length) {
+      serviceFilesAll.push(name);
+      try {
+        const data = inflateEntry(buf, localOff, compSize, method);
+        if (data) serviceProvidersCount += countServiceProviders(data.toString('utf8'));
+      } catch { /* ignore unreadable service descriptor */ }
+      continue;
+    }
+
     if (name.endsWith('.class') && !name.endsWith('module-info.class')) {
       totalClasses++;
-      if (!LIBRARY_PREFIXES.some((p) => name.startsWith(p))) appClassesCount++;
-    } else if (name === 'META-INF/MANIFEST.MF' && localOff + 30 <= buf.length) {
+      if (name.startsWith('io/micronaut/')) hasMicronautRuntime = true;
+      if (name.startsWith('io/netty/')) hasNetty = true;
+      const isLibrary = LIBRARY_PREFIXES.some((p) => name.startsWith(p));
+      if (!isLibrary) appClassesCount++;
+
       try {
-        const lNameLen = buf.readUInt16LE(localOff + 26);
-        const lExtraLen = buf.readUInt16LE(localOff + 28);
-        const dataStart = localOff + 30 + lNameLen + lExtraLen;
-        const raw = buf.subarray(dataStart, dataStart + compSize);
-        const text = (method === 8 ? zlib.inflateRawSync(raw) : raw).toString('utf8');
-        const m = text.match(/^Main-Class:\s*(.+)$/m);
-        if (m) mainClass = m[1].trim();
-      } catch { /* ignore malformed manifest */ }
+        const data = inflateEntry(buf, localOff, compSize, method);
+        if (data && data.length >= 8 && data.readUInt32BE(0) === 0xcafebabe) {
+          const maj = data.readUInt16BE(6);
+          if (minClassMajor === null || maj < minClassMajor) minClassMajor = maj;
+          if (maxClassMajor === null || maj > maxClassMajor) maxClassMajor = maj;
+          if (!isLibrary) {
+            if (scanClassConstantPool(data, detectedApisSet)) {
+              usesServiceLoaderBytecode = true;
+            }
+          }
+        }
+      } catch { /* ignore malformed class entry */ }
     }
   }
 
-  return { fileName, sizeBytes: buf.length, totalClasses, appClassesCount, mainClass };
+  serviceFilesAll.sort();
+  const hasMainClass = Boolean(mainClass);
+  const isFatJar = hasMicronautRuntime || totalClasses > 100;
+  const requiredJavaMajor = classMajorToJavaRelease(maxClassMajor);
+  const recommendedJavaMajor = recommendJavaMajor(requiredJavaMajor);
+  const hasServiceLoader = usesServiceLoaderBytecode || serviceFilesAll.length > 0;
+  const detectedApis = [...detectedApisSet].sort();
+  const multiReleaseVersions = [...multiReleaseSet].sort((a, b) => a - b);
+
+  const localJavaReasons = [];
+  if (hasMainClass && isFatJar) {
+    if (usesServiceLoaderBytecode) {
+      localJavaReasons.push('Application bytecode uses ServiceLoader / SoftServiceLoader');
+    }
+    if (serviceFilesAll.length > 0) {
+      localJavaReasons.push(`Bundles ${serviceFilesAll.length} META-INF/services descriptor${serviceFilesAll.length === 1 ? '' : 's'} (${serviceProvidersCount} provider${serviceProvidersCount === 1 ? '' : 's'})`);
+    }
+    if (hasNetty) {
+      localJavaReasons.push('Bundles Netty HTTP runtime (io.netty.*)');
+    }
+    if (requiredJavaMajor && requiredJavaMajor > 21) {
+      localJavaReasons.push(`Contains Java ${requiredJavaMajor} bytecode (classfile major ${maxClassMajor})`);
+    }
+    for (const api of detectedApis) {
+      if (api !== 'java.util.ServiceLoader' && api !== 'io.micronaut.core.io.service.SoftServiceLoader') {
+        localJavaReasons.push(`References JDK API ${api}`);
+      }
+    }
+  }
+
+  let recommendedEngine = 'browser-js';
+  const reasons = [];
+  if (!hasMainClass || !isFatJar) {
+    recommendedEngine = 'browser-js';
+    if (!hasMainClass) reasons.push('Thin/library JAR without Manifest Main-Class (use Browser JS VM)');
+    if (!isFatJar) reasons.push('Thin JAR without embedded Micronaut runtime dependencies (use Browser JS VM)');
+  } else if (localJavaReasons.length > 0 || hasMicronautRuntime) {
+    recommendedEngine = 'local-java';
+    reasons.push(...localJavaReasons);
+    if (reasons.length === 0) {
+      reasons.push(`Runnable fat Micronaut JAR (${totalClasses} classes, Main-Class: ${mainClass})`);
+    }
+  } else {
+    recommendedEngine = 'browser-js';
+    reasons.push(`Compact JAR (${totalClasses} classes) compatible with Browser JS VM`);
+  }
+
+  const javaLabel = requiredJavaMajor ? `Java ${requiredJavaMajor}` : 'Java';
+  const kindLabel = isFatJar ? (hasMicronautRuntime ? 'Fat Micronaut JAR' : 'Fat JAR') : 'Thin JAR';
+  const slLabel = hasServiceLoader ? ', ServiceLoader' : '';
+  const targetLabel = recommendedEngine === 'local-java'
+    ? `Local Java ${recommendedJavaMajor}`
+    : 'Browser JS VM';
+  const summary = `${kindLabel} (${javaLabel}${slLabel}) -> ${targetLabel}`;
+
+  const analysis = {
+    fileName,
+    sizeBytes: buf.length,
+    totalClasses,
+    appClassesCount,
+    mainClass,
+    hasMainClass,
+    hasMicronautRuntime,
+    hasNetty,
+    isFatJar,
+    minClassMajor,
+    maxClassMajor,
+    javaRelease: requiredJavaMajor,
+    requiredJavaMajor,
+    recommendedJavaMajor,
+    hasServiceLoader,
+    usesServiceLoaderBytecode,
+    appUsesServiceLoader: usesServiceLoaderBytecode,
+    serviceFiles: serviceFilesAll.slice(0, MAX_REPORTED_SERVICE_FILES),
+    serviceFilesCount: serviceFilesAll.length,
+    serviceProvidersCount,
+    detectedApis,
+    multiReleaseVersions,
+    recommendedEngine,
+    reasons,
+    localJavaReasons,
+    summary,
+  };
+
+  return enrichAnalysisWithJdk(analysis, jdkManager);
 }
 
 function parseLogLine(line, stream) {
   const trimmed = line.replace(/\r$/, '');
-  // Match Logback/SLF4J: "14:05:01.123 [main] INFO  l.d.t.service.TaskService -- Seeded 3..." (or single "-")
   const m = trimmed.match(/^(?:\d{2}:\d{2}:\d{2}(?:\.\d{3})?\s+)?(?:\[([^\]]+)\]\s+)?(TRACE|DEBUG|INFO|WARN|ERROR)\s+(\S+)\s+--?\s+(.*)$/);
   if (m) {
     const lvlMap = { TRACE: 'V', DEBUG: 'D', INFO: 'I', WARN: 'W', ERROR: 'E' };
@@ -164,8 +471,8 @@ function createJavaRunner({
   requestTimeoutMs = 30000,
 } = {}) {
   let tempDir = null;
-  const uploads = new Map(); // uploadId -> { path, fileName, sizeBytes, jarSummary, createdAt }
-  let active = null; // active running session object
+  const uploads = new Map(); // uploadId -> { path, fileName, sizeBytes, jarSummary, jarAnalysis, createdAt }
+  let active = null;
   const recent = [];
 
   const recordTraffic = (entry) => {
@@ -181,21 +488,46 @@ function createJavaRunner({
     return tempDir;
   }
 
+  function inspectBuffer(buffer, rawFileName = 'app.jar') {
+    const cleanName = path.basename(String(rawFileName || 'app.jar').replace(/[^a-zA-Z0-9._-]/g, '_')) || 'app.jar';
+    return inspectJarBuffer(buffer, cleanName, { jdkManager });
+  }
+
+  function inspectUpload(uploadId) {
+    const rec = uploads.get(uploadId);
+    if (!rec) return null;
+    // Refresh JDK readiness fields against current jdkManager state
+    rec.jarAnalysis = enrichAnalysisWithJdk(rec.jarAnalysis, jdkManager);
+    return rec.jarAnalysis;
+  }
+
   function storeUpload(buffer, rawFileName = 'app.jar') {
     const dir = ensureTempDir();
     const uploadId = crypto.randomBytes(16).toString('hex');
     const cleanName = path.basename(String(rawFileName || 'app.jar').replace(/[^a-zA-Z0-9._-]/g, '_')) || 'app.jar';
     const filePath = path.join(dir, `${uploadId}.jar`);
     fs.writeFileSync(filePath, buffer, { mode: 0o600 });
-    const jarSummary = inspectJarBuffer(buffer, cleanName);
+    const jarAnalysis = inspectJarBuffer(buffer, cleanName, { jdkManager });
+    const jarSummary = {
+      fileName: jarAnalysis.fileName,
+      sizeBytes: jarAnalysis.sizeBytes,
+      totalClasses: jarAnalysis.totalClasses,
+      appClassesCount: jarAnalysis.appClassesCount,
+      mainClass: jarAnalysis.mainClass,
+      maxClassMajor: jarAnalysis.maxClassMajor,
+      requiredJavaMajor: jarAnalysis.requiredJavaMajor,
+      recommendedJavaMajor: jarAnalysis.recommendedJavaMajor,
+      hasServiceLoader: jarAnalysis.hasServiceLoader,
+    };
     uploads.set(uploadId, {
       path: filePath,
       fileName: cleanName,
       sizeBytes: buffer.length,
       jarSummary,
+      jarAnalysis,
       createdAt: Date.now(),
     });
-    return { uploadId, sizeBytes: buffer.length, fileName: cleanName };
+    return { uploadId, sizeBytes: buffer.length, fileName: cleanName, jarSummary, jarAnalysis };
   }
 
   function deleteUpload(uploadId) {
@@ -213,7 +545,6 @@ function createJavaRunner({
     }
   }
 
-  // Ensure temp files & child processes are always cleaned up on process exit
   const onProcessExit = () => {
     if (active && active.proc && !active.proc.killed) {
       try { active.proc.kill('SIGKILL'); } catch { /* ignore */ }
@@ -293,7 +624,7 @@ function createJavaRunner({
       });
 
       upReq.on('timeout', () => {
-        upReq.destroy(Object.assign(new Error(`Upstream Micronaut timeout after ${requestTimeoutMs}ms`), { code: 'ETIMEDOUT' }));
+        upReq.destroy(Object.assign(new Error(`Upstream Local Java timeout after ${requestTimeoutMs}ms`), { code: 'ETIMEDOUT' }));
       });
       upReq.on('error', reject);
       if (bodyBuf && bodyBuf.length > 0) upReq.write(bodyBuf);
@@ -338,12 +669,23 @@ function createJavaRunner({
     }
   }
 
-  async function startSession({ uploadId, jarPath: directJarPath, fileName, config = {}, debugAttach = false, breakpoints = [], onEvent = () => {} }) {
+  async function startSession({
+    uploadId,
+    jarPath: directJarPath,
+    fileName,
+    config = {},
+    debugAttach = false,
+    breakpoints = [],
+    javaMajor = null,
+    autoDownload = false,
+    onEvent = () => {},
+  }) {
     await stopSession({ deleteJar: true });
 
     const bootStartedAt = Date.now();
     let jarPath = directJarPath || null;
     let jarSummary = null;
+    let jarAnalysis = null;
     let resolvedFileName = fileName || 'app.jar';
 
     if (uploadId) {
@@ -353,17 +695,68 @@ function createJavaRunner({
       }
       jarPath = rec.path;
       jarSummary = rec.jarSummary;
+      jarAnalysis = enrichAnalysisWithJdk(rec.jarAnalysis, jdkManager);
       resolvedFileName = fileName || rec.fileName;
     } else if (jarPath && fs.existsSync(jarPath)) {
       const buf = fs.readFileSync(jarPath);
       resolvedFileName = fileName || path.basename(jarPath);
-      jarSummary = inspectJarBuffer(buf, resolvedFileName);
+      jarAnalysis = inspectJarBuffer(buf, resolvedFileName, { jdkManager });
+      jarSummary = {
+        fileName: jarAnalysis.fileName,
+        sizeBytes: jarAnalysis.sizeBytes,
+        totalClasses: jarAnalysis.totalClasses,
+        appClassesCount: jarAnalysis.appClassesCount,
+        mainClass: jarAnalysis.mainClass,
+        maxClassMajor: jarAnalysis.maxClassMajor,
+        requiredJavaMajor: jarAnalysis.requiredJavaMajor,
+        recommendedJavaMajor: jarAnalysis.recommendedJavaMajor,
+        hasServiceLoader: jarAnalysis.hasServiceLoader,
+      };
     } else {
       throw new Error('Missing uploadId or JAR file');
     }
 
-    onEvent({ t: 'progress', phase: 'jdk', value: 0.1, detail: 'Verifying local OpenJDK 21 & agent JAR…' });
-    const runtime = jdkManager.resolveRuntime();
+    const explicitMajor = javaMajor !== null && javaMajor !== undefined && javaMajor !== ''
+      ? Number(javaMajor)
+      : null;
+    if (explicitMajor !== null && jarAnalysis.requiredJavaMajor && explicitMajor < jarAnalysis.requiredJavaMajor) {
+      throw new Error(
+        `Requested Java ${explicitMajor} cannot execute ${resolvedFileName}, which requires Java ${jarAnalysis.requiredJavaMajor}+ `
+        + `(classfile major ${jarAnalysis.maxClassMajor}). Use Java ${jarAnalysis.recommendedJavaMajor} instead.`
+      );
+    }
+
+    const minMajor = explicitMajor || jarAnalysis.requiredJavaMajor || 17;
+    const preferredMajor = explicitMajor || jarAnalysis.recommendedJavaMajor || 21;
+
+    onEvent({
+      t: 'progress',
+      phase: 'jdk',
+      value: 0.08,
+      detail: `Selecting compatible OpenJDK runner for ${resolvedFileName} (Java ${preferredMajor})…`,
+    });
+
+    const runtime = typeof jdkManager.ensureRuntime === 'function'
+      ? await jdkManager.ensureRuntime({
+          minMajor,
+          preferredMajor,
+          exactMajor: explicitMajor,
+          autoDownload: Boolean(autoDownload),
+          onProgress(ev) {
+            const p = typeof ev.progress === 'number' ? ev.progress : 0.1;
+            onEvent({
+              t: 'progress',
+              phase: ev.phase || 'jdk-download',
+              value: Number((0.08 + p * 0.32).toFixed(3)),
+              detail: ev.detail || `Downloading OpenJDK ${ev.downloadingVersion || preferredMajor}…`,
+              downloadingVersion: ev.downloadingVersion || preferredMajor,
+            });
+          },
+        })
+      : jdkManager.resolveRuntime({ minMajor, preferredMajor, exactMajor: explicitMajor });
+
+    // Refresh analysis with final JDK state
+    jarAnalysis = enrichAnalysisWithJdk(jarAnalysis, jdkManager);
 
     const agentPort = await getFreeLoopbackPort();
     const jdwpPort = await getFreeLoopbackPort();
@@ -380,7 +773,10 @@ function createJavaRunner({
       fileName: resolvedFileName,
       jarPath,
       jarSummary,
+      jarAnalysis,
       javaVersion: runtime.version,
+      javaMajor: runtime.major,
+      javaSource: runtime.source,
       agentPort,
       jdwpPort,
       internalServerPort,
@@ -392,6 +788,7 @@ function createJavaRunner({
       properties: {},
       memory: null,
       mockStats: null,
+      micronautDetected: false,
       startedAt: Date.now(),
       ready: false,
       stopping: false,
@@ -409,11 +806,12 @@ function createJavaRunner({
     };
     active = sess;
 
+    let readySettled = false;
     let resolveReady;
     let rejectReady;
     const readyPromise = new Promise((res, rej) => {
-      resolveReady = res;
-      rejectReady = rej;
+      resolveReady = (v) => { if (!readySettled) { readySettled = true; res(v); } };
+      rejectReady = (e) => { if (!readySettled) { readySettled = true; rej(e); } };
     });
 
     // 1. Start Agent Control TCP Server on 127.0.0.1:<agentPort>
@@ -436,6 +834,7 @@ function createJavaRunner({
               authed = true;
               sess.agentSocket = sock;
               if (msg.javaVersion) sess.javaVersion = msg.javaVersion;
+              if (msg.memory) sess.memory = msg.memory;
               sess.sendAgentJson({
                 t: 'init',
                 classMocks: Array.isArray(debugCfg.classMocks) ? debugCfg.classMocks : [],
@@ -449,13 +848,15 @@ function createJavaRunner({
             continue;
           }
 
-          if (msg.t === 'ready') {
+          if (msg.t === 'micronaut_detected') {
+            sess.micronautDetected = true;
+          } else if (msg.t === 'ready') {
             sess.appName = msg.appName || 'micronaut-app';
             if (msg.port && Number(msg.port) > 0) sess.internalServerPort = Number(msg.port);
             sess.routes = Array.isArray(msg.routes) ? msg.routes : [];
             sess.beans = Array.isArray(msg.beans) ? msg.beans : [];
             sess.properties = msg.properties || {};
-            sess.memory = msg.memory || null;
+            sess.memory = msg.memory || sess.memory || null;
             sess.mockStats = msg.mockStats || null;
             if (msg.javaVersion) sess.javaVersion = msg.javaVersion;
             resolveReady(msg);
@@ -486,21 +887,29 @@ function createJavaRunner({
     });
     sess.agentServer = agentServer;
 
-    // 2. Build JVM args & spawn OpenJDK 21
-    onEvent({ t: 'progress', phase: 'spawn', value: 0.25, detail: `Launching OpenJDK ${runtime.version} (${resolvedFileName})…` });
+    // 2. Build JVM args & spawn selected OpenJDK
+    onEvent({
+      t: 'progress',
+      phase: 'spawn',
+      value: 0.45,
+      detail: `Launching OpenJDK ${runtime.version} (${resolvedFileName})…`,
+    });
+    const customProps = parseKeyValueLines(svcCfg.propertiesText || '');
     const jvmArgs = [
       `-javaagent:${runtime.agentJarPath}=port=${agentPort};token=${agentToken}`,
       `-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:${jdwpPort}`,
       '-Dmicronaut.server.host=127.0.0.1',
       `-Dmicronaut.server.port=${internalServerPort}`,
     ];
+    if (!Object.prototype.hasOwnProperty.call(customProps, 'server.port')) {
+      jvmArgs.push(`-Dserver.port=${internalServerPort}`);
+    }
 
     const profiles = String(svcCfg.profiles || '').split(',').map((s) => s.trim()).filter(Boolean);
     if (profiles.length > 0) {
       jvmArgs.push(`-Dmicronaut.environments=${profiles.join(',')}`);
     }
 
-    const customProps = parseKeyValueLines(svcCfg.propertiesText || '');
     for (const [k, v] of Object.entries(customProps)) {
       if (k === 'micronaut.server.port' || k === 'micronaut.server.host') continue;
       jvmArgs.push(`-D${k}=${v}`);
@@ -508,7 +917,12 @@ function createJavaRunner({
     jvmArgs.push('-jar', jarPath);
 
     const customEnv = parseKeyValueLines(svcCfg.envText || '');
-    const procEnv = { ...process.env, ...customEnv };
+    const procEnv = {
+      ...process.env,
+      PORT: String(internalServerPort),
+      MICRONAUT_SERVER_PORT: String(internalServerPort),
+      ...customEnv,
+    };
 
     const proc = spawn(runtime.javaBin, jvmArgs, {
       env: procEnv,
@@ -534,7 +948,6 @@ function createJavaRunner({
             errorLogLines.push(line);
             if (errorLogLines.length > 40) errorLogLines.shift();
           }
-          // Skip noisy JDWP listening banner from console error logs
           if (line.startsWith('Listening for transport dt_socket')) continue;
           onEvent({ t: 'log', entry: parseLogLine(line, kind) });
         }
@@ -562,7 +975,7 @@ function createJavaRunner({
 
     // 3. Connect JDWP client, arm initial breakpoints if requested, and un-suspend VM
     try {
-      onEvent({ t: 'progress', phase: 'jdwp', value: 0.45, detail: 'Attaching JDWP debugger transport…' });
+      onEvent({ t: 'progress', phase: 'jdwp', value: 0.58, detail: 'Attaching JDWP debugger transport…' });
       const jdwp = new JdwpClient({
         host: '127.0.0.1',
         port: jdwpPort,
@@ -580,20 +993,53 @@ function createJavaRunner({
         }
       }
 
-      onEvent({ t: 'progress', phase: 'boot', value: 0.65, detail: 'Booting Micronaut DI container & EmbeddedServer…' });
+      onEvent({
+        t: 'progress',
+        phase: 'boot',
+        value: 0.72,
+        detail: jarAnalysis.hasMicronautRuntime
+          ? 'Booting Micronaut DI container & EmbeddedServer…'
+          : `Booting ${resolvedFileName} on OpenJDK ${runtime.version}…`,
+      });
       await jdwp.resumeInitialVm();
 
-      // 4. Wait for agent 'ready' event (with timeout)
+      // 4. Wait for agent 'ready' event (with standalone HTTP JAR fallback when Micronaut is not present)
+      let stopFallbackProbe = false;
+      const startNonMicronautProbe = async () => {
+        while (!stopFallbackProbe && !readySettled && !sess.stopping) {
+          await new Promise((r) => setTimeout(r, 200));
+          if (stopFallbackProbe || readySettled || sess.stopping) return;
+          if (sess.micronautDetected) return; // Micronaut handles its own rich ServerStartupEvent ready
+          if (sess.jdwp && sess.jdwp.paused) continue;
+          const open = await isTcpPortOpen('127.0.0.1', sess.internalServerPort);
+          if (!open) continue;
+          // Brief grace window in case Micronaut ApplicationContextConfigurer is about to fire
+          await new Promise((r) => setTimeout(r, 600));
+          if (stopFallbackProbe || readySettled || sess.stopping || sess.micronautDetected) return;
+          if (sess.proc && sess.proc.exitCode === null) {
+            sess.appName = resolvedFileName.replace(/\.jar$/i, '');
+            sess.routes = [];
+            sess.beans = [];
+            sess.properties = customProps;
+            sess.mockStats = [];
+            resolveReady({ t: 'ready', standalone: true });
+            return;
+          }
+        }
+      };
+      startNonMicronautProbe().catch(() => {});
+
       const timeoutTimer = setTimeout(() => {
-        rejectReady(new Error('Timed out waiting for Micronaut server startup (45s)'));
+        rejectReady(new Error('Timed out waiting for Local Java HTTP server startup (45s)'));
       }, 45000);
       try {
         await readyPromise;
       } finally {
+        stopFallbackProbe = true;
         clearTimeout(timeoutTimer);
       }
 
-      // Ensure internal HTTP server socket is actually accepting TCP connections before opening tap proxy
+      // Ensure internal HTTP server socket is accepting TCP connections before opening tap proxy
       await waitForTcpPort('127.0.0.1', sess.internalServerPort, 8000);
 
       // 5. Start public HTTP Tap Proxy on 127.0.0.1:<publicPort> -> 127.0.0.1:<internalServerPort>
@@ -662,12 +1108,14 @@ function createJavaRunner({
       sess.ready = true;
 
       const bootMs = Date.now() - bootStartedAt;
-      onEvent({ t: 'progress', phase: 'ready', value: 1, detail: `Ready in ${bootMs}ms` });
+      onEvent({ t: 'progress', phase: 'ready', value: 1, detail: `Ready on OpenJDK ${sess.javaVersion} in ${bootMs}ms` });
 
       const readyPayload = {
         t: 'ready',
         engine: 'local-java',
         javaVersion: sess.javaVersion,
+        javaMajor: sess.javaMajor,
+        javaSource: sess.javaSource,
         appName: sess.appName,
         port: sess.publicPort,
         serviceUrl: sess.serviceUrl,
@@ -675,6 +1123,7 @@ function createJavaRunner({
         beans: sess.beans,
         properties: sess.properties,
         jarSummary: sess.jarSummary,
+        jarAnalysis: sess.jarAnalysis,
         bootMs,
         memory: sess.memory,
         mockStats: Array.isArray(sess.mockStats) ? sess.mockStats : (sess.mockStats?.classMocks || []),
@@ -690,7 +1139,7 @@ function createJavaRunner({
 
   async function handleHttpRequest(msg) {
     if (!active || !active.ready) {
-      throw new Error('Local Java Micronaut service is not running');
+      throw new Error('Local Java service is not running');
     }
     const bodyBuf = msg.bodyBase64 ? Buffer.from(msg.bodyBase64, 'base64') : Buffer.alloc(0);
     const result = await forwardToMicronaut(active.internalServerPort, {
@@ -747,6 +1196,8 @@ function createJavaRunner({
       port: active.publicPort,
       serviceUrl: active.serviceUrl,
       javaVersion: active.javaVersion,
+      javaMajor: active.javaMajor,
+      javaSource: active.javaSource,
       routes: active.routes,
       beansCount: active.beans.length,
       startedAt: active.startedAt,
@@ -765,6 +1216,8 @@ function createJavaRunner({
   }
 
   return {
+    inspectBuffer,
+    inspectUpload,
     storeUpload,
     deleteUpload,
     startSession,
@@ -779,4 +1232,9 @@ function createJavaRunner({
   };
 }
 
-module.exports = { createJavaRunner, inspectJarBuffer };
+module.exports = {
+  createJavaRunner,
+  inspectJarBuffer,
+  classMajorToJavaRelease,
+  recommendJavaMajor,
+};

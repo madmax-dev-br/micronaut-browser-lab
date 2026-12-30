@@ -5,7 +5,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Micronaut Browser Lab Java 21 Agent entrypoint.
+ * Micronaut Browser Lab Java 17+ Agent entrypoint (compatible with OpenJDK 17, 21, 25).
  * Connected via -javaagent:relay/assets/micronaut-lab-agent.jar=port=<agentPort>;token=<token>.
  */
 public final class MicronautLabAgent {

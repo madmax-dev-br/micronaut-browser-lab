@@ -1,15 +1,33 @@
 // Micronaut Browser Lab UI Controller.
-// Supports Dual-Engine execution (Local OpenJDK 21 + JDWP via companion relay OR Browser JS Bytecode VM in Web Worker),
+// Supports Dual-Engine execution (JAR-aware multi-version Local OpenJDK 17/21/25 + JDWP via companion relay OR Browser JS Bytecode VM in Web Worker),
 // DI Class Mocking (stub / spy / custom Java source), Code Browser (Java decompiler + Bytecode + Info), and Unified Debugger.
 
 import { MicronautWorkerClient } from '../worker-client.js';
-import { RelayServiceClient, DEFAULT_RELAY_ORIGIN } from '../relay-client.js';
+import {
+  RelayServiceClient,
+  DEFAULT_RELAY_ORIGIN,
+  DEFAULT_JAVA_MAJOR,
+  DEFAULT_SUPPORTED_JAVA_MAJORS,
+  findCompatibleInstalledJdk,
+  normalizeLocalJavaStatus,
+  parseJavaMajor,
+} from '../relay-client.js';
+import { analyzeJarForRuntime } from '../zip/jar-analyzer.js';
 import { defaultConfig, exportConfigBundle, validateConfigBundle } from '../config-bundle.js';
 import { buildDiagnosticsReport, buildCompactSummary, formatBytes } from '../diagnostics.js';
 import { exportHar12 } from '../network-policy.js';
 import { createCodeBrowser, createCodeBrowserApi, toDotted } from './code-browser.js';
 import { createDebuggerController } from './debugger-controller.js';
 import { createDebuggerUi } from './debugger-ui.js';
+import {
+  normalizeJarAnalysis,
+  mergeJarAnalyses,
+  describeJarRequirements,
+  buildDownloadReason,
+  planJarExecution,
+  isRecoverableBrowserVmError,
+  buildOfflineLocalJavaGuidance,
+} from './runtime-planner.js';
 
 const $ = (id) => document.getElementById(id);
 const STORAGE_KEY = 'mlab-config-v1';
@@ -64,10 +82,12 @@ const state = {
   loading: false,
   activeEngine: null, // 'local-java' | 'browser-js' | null
   javaVersion: null,
+  javaMajor: null,
   localServiceUrl: null,
   jarBytes: null,
   jarFileName: null,
   jarSummary: null,
+  jarAnalysis: null,
   appName: null,
   port: 8080,
   profiles: [],
@@ -84,6 +104,9 @@ const state = {
   relay: { connected: false, bridgeOpen: false, relayOrigin: DEFAULT_RELAY_ORIGIN, serviceUrl: null, servicePort: null, replaced: false },
   localJava: null,
   downloadingJdk: false,
+  downloadingJdkVersion: null,
+  downloadingJdkReason: null,
+  wsJdkDownloading: false,
   pausedInfo: null,
   lastAutoOpenedPauseKey: null,
   lastResponse: null,
@@ -127,10 +150,33 @@ const relayClient = new RelayServiceClient({
     }
   },
   onLocalJavaStatus(lj) {
-    state.localJava = lj;
+    state.localJava = lj ? normalizeLocalJavaStatus(lj) : null;
     renderLocalJavaStatus();
   },
+  onLocalJarAnalysis(analysis) {
+    if (analysis) {
+      state.jarAnalysis = mergeJarAnalyses(state.jarAnalysis, analysis);
+      renderLocalJavaStatus();
+    }
+  },
   onLocalProgress(ev) {
+    if (ev?.phase === 'jdk-download') {
+      state.wsJdkDownloading = true;
+      state.downloadingJdkVersion = parseJavaMajor(ev.downloadingVersion) || state.downloadingJdkVersion || DEFAULT_JAVA_MAJOR;
+      if (state.localJava) {
+        state.localJava = {
+          ...state.localJava,
+          downloading: true,
+          downloadingVersion: state.downloadingJdkVersion,
+          progress: typeof ev.value === 'number' ? ev.value : state.localJava.progress,
+          detail: ev.detail || state.localJava.detail,
+        };
+      }
+      renderLocalJavaStatus();
+    } else if (state.wsJdkDownloading) {
+      state.wsJdkDownloading = false;
+      renderLocalJavaStatus();
+    }
     if (state.loading) {
       $('operation-panel').hidden = false;
       $('operation-message').textContent = ev.detail || 'Starting Local Java…';
@@ -307,44 +353,194 @@ function handleMockHit(hit) {
   renderRuleLists();
 }
 
-// ---- Local Java Status & Download ----
+// ---- Local Java Status, JAR Requirements & On-Demand Multi-Version Download ----
 
-function renderLocalJavaStatus() {
+function syncJdkVersionSelect(lj, preferredMajor = null) {
+  const sel = $('jdk-download-version');
+  if (!sel) return DEFAULT_JAVA_MAJOR;
+  const supported = Array.isArray(lj?.supportedMajors) && lj.supportedMajors.length
+    ? lj.supportedMajors
+    : DEFAULT_SUPPORTED_JAVA_MAJORS;
+  const installedSet = new Set((lj?.installedVersions || []).map((v) => v.major));
+  const currentVal = parseJavaMajor(sel.value);
+  const desired = (preferredMajor && supported.includes(preferredMajor))
+    ? preferredMajor
+    : (supported.includes(currentVal) ? currentVal : (lj?.defaultMajor || DEFAULT_JAVA_MAJOR));
+
+  const desiredKey = supported.map((m) => `${m}:${installedSet.has(m) ? 1 : 0}`).join(',');
+  if (sel.dataset.key !== desiredKey) {
+    sel.innerHTML = supported.map((m) => {
+      const label = installedSet.has(m) ? `Java ${m} (installed)` : `Java ${m} (LTS)`;
+      return `<option value="${m}">${label}</option>`;
+    }).join('');
+    sel.dataset.key = desiredKey;
+  }
+  sel.value = String(desired);
+  return parseJavaMajor(sel.value) || DEFAULT_JAVA_MAJOR;
+}
+
+function renderJarRequirementsBox(lj) {
+  const box = $('jar-req-box');
+  if (!box) return;
+  const a = state.jarAnalysis;
+  if (!a) {
+    box.hidden = true;
+    return;
+  }
+
+  box.hidden = false;
+  const enginePill = $('jar-req-engine');
+  const tagsEl = $('jar-req-tags');
+  const detailEl = $('jar-req-detail');
+
+  if (a.recommendedEngine === 'local-java') {
+    enginePill.className = 'jar-req-pill is-local-java';
+    enginePill.textContent = `rec: Local Java ${a.recommendedJavaMajor}`;
+  } else {
+    enginePill.className = 'jar-req-pill is-browser-js';
+    enginePill.textContent = 'rec: Browser JS VM';
+  }
+
+  const tags = [];
+  if (a.requiredJavaMajor) {
+    const cls = a.requiredJavaMajor > 21 ? 'jar-req-tag is-accent' : 'jar-req-tag';
+    tags.push(`<span class="${cls}">Java ${a.requiredJavaMajor} bytecode</span>`);
+  }
+  if (a.canRunOnLocalJava) {
+    tags.push('<span class="jar-req-tag is-ok">fat JAR</span>');
+  } else if (a.isFatJar) {
+    tags.push('<span class="jar-req-tag is-accent">fat JAR · no Main-Class</span>');
+  } else {
+    tags.push('<span class="jar-req-tag">thin JAR</span>');
+  }
+  if (a.hasServiceLoader) {
+    const svcSuffix = a.serviceFilesCount > 0 ? ` (${a.serviceFilesCount})` : '';
+    tags.push(`<span class="jar-req-tag is-accent">ServiceLoader${svcSuffix}</span>`);
+  }
+  if (a.hasNetty) {
+    tags.push('<span class="jar-req-tag">Netty</span>');
+  }
+  if (a.hasMicronautRuntime) {
+    tags.push('<span class="jar-req-tag">Micronaut runtime</span>');
+  }
+  tagsEl.innerHTML = tags.join('');
+
+  const compat = state.relay.connected
+    ? findCompatibleInstalledJdk(lj, { minMajor: a.requiredJavaMajor || 0, preferredMajor: a.recommendedJavaMajor })
+    : null;
+  if (a.recommendedEngine === 'local-java' && state.relay.connected && !compat) {
+    detailEl.textContent = `Needs OpenJDK ${a.recommendedJavaMajor} — Auto mode will download it automatically into .local-jdk/.`;
+  } else if (a.recommendedEngine === 'local-java' && !state.relay.connected) {
+    detailEl.innerHTML = `Needs Local OpenJDK ${a.recommendedJavaMajor}. Start <code>make start</code> or <code>npm run relay</code> to auto-download.`;
+  } else if (a.summary) {
+    detailEl.textContent = a.summary;
+  } else {
+    detailEl.textContent = describeJarRequirements(a);
+  }
+}
+
+function renderLocalJavaStatus({ preferMajor = null } = {}) {
   const badge = $('local-java-badge');
   const note = $('local-java-status');
   const prog = $('local-java-progress');
   const dlBtn = $('btn-download-jdk');
-  const lj = state.localJava;
+  const verSel = $('jdk-download-version');
+  const versionsEl = $('local-java-versions');
+  const lj = normalizeLocalJavaStatus(state.localJava);
+
+  renderJarRequirementsBox(lj);
+
+  const jarNeededMajor = (state.jarAnalysis?.recommendedEngine === 'local-java')
+    ? state.jarAnalysis.recommendedJavaMajor
+    : null;
+  const compatForJar = (jarNeededMajor && state.relay.connected)
+    ? findCompatibleInstalledJdk(lj, {
+      minMajor: state.jarAnalysis?.requiredJavaMajor || 0,
+      preferredMajor: jarNeededMajor,
+    })
+    : null;
+  const selectedMajor = syncJdkVersionSelect(
+    lj,
+    preferMajor || (jarNeededMajor && !compatForJar ? jarNeededMajor : null),
+  );
 
   if (!state.relay.connected) {
     badge.className = 'local-java-badge';
     badge.textContent = 'relay offline';
-    note.innerHTML = 'Start the local relay (<code>npm run relay</code> or <code>make start</code>) to use or download OpenJDK 21.';
+    versionsEl.hidden = true;
+    const neededText = jarNeededMajor ? `OpenJDK ${jarNeededMajor}` : 'OpenJDK 17 / 21 / 25';
+    note.innerHTML = `Start the local relay (<code>npm run relay</code> or <code>make start</code>) to auto-download and run ${esc(neededText)}.`;
     prog.hidden = true;
+    verSel.disabled = true;
     dlBtn.disabled = true;
     dlBtn.hidden = false;
-    dlBtn.textContent = 'Download local Java';
+    dlBtn.className = 'cp-button primary sm';
+    dlBtn.textContent = `Download Java ${selectedMajor}`;
     return;
   }
 
-  if (state.downloadingJdk || lj?.downloading) {
+  const installed = lj?.installedVersions || [];
+  const isBusy = state.downloadingJdk || state.wsJdkDownloading || Boolean(lj?.downloading);
+  const dlVer = state.downloadingJdkVersion || lj?.downloadingVersion || selectedMajor;
+
+  // Render installed / downloading / needed version chips
+  const chips = [];
+  for (const v of installed) {
+    const src = v.localInstalled ? 'local' : (v.source || 'system');
+    chips.push(`<span class="jdk-ver-chip is-installed" title="OpenJDK ${esc(v.version || v.major)} (${esc(v.source || src)})">JDK ${v.major} · ${esc(src)}</span>`);
+  }
+  if (isBusy && !installed.some((v) => v.major === dlVer)) {
+    chips.push(`<span class="jdk-ver-chip is-downloading">JDK ${dlVer} · downloading…</span>`);
+  } else if (jarNeededMajor && !compatForJar) {
+    chips.push(`<span class="jdk-ver-chip is-needed">JDK ${jarNeededMajor} · needed</span>`);
+  }
+  versionsEl.innerHTML = chips.join('');
+  versionsEl.hidden = chips.length === 0;
+
+  if (isBusy) {
     badge.className = 'local-java-badge is-busy';
-    badge.textContent = 'downloading…';
-    note.textContent = lj?.detail || 'Downloading Adoptium Temurin OpenJDK 21 into .local-jdk/…';
+    badge.textContent = `downloading JDK ${dlVer}…`;
+    const baseDetail = lj?.detail || `Downloading Adoptium Temurin OpenJDK ${dlVer} into .local-jdk/…`;
+    note.textContent = state.downloadingJdkReason && !baseDetail.includes(state.downloadingJdkReason)
+      ? `${state.downloadingJdkReason} (${baseDetail})`
+      : baseDetail;
     prog.hidden = false;
     prog.value = typeof lj?.progress === 'number' ? lj.progress : 0.1;
+    verSel.disabled = true;
     dlBtn.disabled = true;
     dlBtn.hidden = false;
-    dlBtn.textContent = 'Downloading…';
+    dlBtn.className = 'cp-button primary sm';
+    dlBtn.textContent = `Downloading JDK ${dlVer}…`;
     return;
   }
 
-  if (lj?.available) {
-    badge.className = 'local-java-badge is-ready';
-    badge.textContent = lj.version ? `JDK ${lj.version}` : 'installed';
-    note.textContent = `OpenJDK ${lj.version || '21'} installed (${lj.source || '.local-jdk'})${lj.agentReady ? ' · agent ready' : ''}.`;
-    prog.hidden = true;
-    dlBtn.hidden = true;
+  verSel.disabled = false;
+  dlBtn.hidden = false;
+  dlBtn.disabled = false;
+  prog.hidden = true;
+
+  const selectedInstalled = installed.some((v) => v.major === selectedMajor);
+  if (selectedInstalled) {
+    dlBtn.className = 'cp-button sm';
+    dlBtn.textContent = `Reinstall Java ${selectedMajor}`;
+  } else {
+    dlBtn.className = 'cp-button primary sm';
+    dlBtn.textContent = `Download Java ${selectedMajor}`;
+  }
+
+  if (installed.length > 0) {
+    if (jarNeededMajor && !compatForJar) {
+      badge.className = 'local-java-badge is-missing';
+      badge.textContent = `needs JDK ${jarNeededMajor}`;
+      note.textContent = `Installed: ${installed.map((v) => `OpenJDK ${v.version || v.major}`).join(', ')}. Loaded JAR requires OpenJDK ${jarNeededMajor}.`;
+    } else {
+      badge.className = 'local-java-badge is-ready';
+      badge.textContent = installed.length === 1
+        ? `JDK ${installed[0].version || installed[0].major}`
+        : `${installed.length} JDKs ready`;
+      const summaryList = installed.map((v) => `OpenJDK ${v.version || v.major} (${v.source || '.local-jdk'})`).join(', ');
+      note.textContent = `${summaryList}${lj?.agentReady ? ' · agent ready' : ''}.`;
+    }
     return;
   }
 
@@ -352,42 +548,62 @@ function renderLocalJavaStatus() {
   badge.textContent = 'not installed';
   note.innerHTML = lj?.error
     ? esc(lj.error)
-    : 'Not installed in <code>.local-jdk/</code> yet. Click <b>Download local Java</b> to install Adoptium Temurin OpenJDK 21 locally.';
-  prog.hidden = true;
-  dlBtn.hidden = false;
-  dlBtn.disabled = false;
-  dlBtn.textContent = 'Download local Java';
+    : `No local JDK installed in <code>.local-jdk/</code> yet. Click <b>Download Java ${selectedMajor}</b> or run a JAR in Auto mode to install Adoptium Temurin OpenJDK ${selectedMajor}.`;
 }
 
-async function triggerLocalJavaDownload({ showOpPanel = false } = {}) {
+async function triggerLocalJavaDownload({ version = null, force = false, showOpPanel = false, reason = null } = {}) {
+  const targetMajor = parseJavaMajor(version)
+    || parseJavaMajor($('jdk-download-version')?.value)
+    || state.jarAnalysis?.recommendedJavaMajor
+    || state.localJava?.defaultMajor
+    || DEFAULT_JAVA_MAJOR;
+
   if (state.downloadingJdk) return state.localJava;
   state.downloadingJdk = true;
-  renderLocalJavaStatus();
+  state.downloadingJdkVersion = targetMajor;
+  state.downloadingJdkReason = reason || null;
+  renderLocalJavaStatus({ preferMajor: targetMajor });
+
+  const startText = reason || `Downloading project-local OpenJDK ${targetMajor} into .local-jdk/…`;
   if (showOpPanel) {
     $('operation-panel').hidden = false;
-    $('operation-message').textContent = 'Downloading project-local OpenJDK 21…';
+    $('operation-message').textContent = startText;
     $('operation-progress').value = 0.05;
   }
-  setStatus('loading', 'Downloading Adoptium Temurin OpenJDK 21 into .local-jdk/…');
+  setStatus('loading', startText);
+  pushTrace({ at: Date.now(), message: startText });
+
   try {
     const finalStatus = await relayClient.downloadLocalJava({
+      version: targetMajor,
+      force,
       onProgress(st) {
         state.localJava = st;
-        renderLocalJavaStatus();
+        renderLocalJavaStatus({ preferMajor: targetMajor });
         if (showOpPanel) {
-          $('operation-message').textContent = st.detail || 'Downloading OpenJDK 21…';
+          const pct = typeof st.progress === 'number' ? Math.round(st.progress * 100) : null;
+          const detail = st.detail || `Downloading OpenJDK ${targetMajor}…`;
+          $('operation-message').textContent = reason
+            ? `${reason}${pct !== null && pct > 0 ? ` (${pct}%)` : ''}`
+            : detail;
           if (typeof st.progress === 'number') $('operation-progress').value = st.progress;
         }
       },
     });
     state.localJava = finalStatus;
-    setStatus('ok', `Local OpenJDK ${finalStatus?.version || '21'} installed and ready.`);
+    const installedEntry = (finalStatus?.installedVersions || []).find((v) => v.major === targetMajor);
+    const label = installedEntry?.version || finalStatus?.version || String(targetMajor);
+    const doneMsg = `Local OpenJDK ${label} installed and ready.`;
+    setStatus('ok', doneMsg);
+    pushTrace({ at: Date.now(), message: doneMsg });
     return finalStatus;
   } catch (err) {
-    setStatus('error', `OpenJDK download failed: ${err?.message || err}`);
+    setStatus('error', `OpenJDK ${targetMajor} download failed: ${err?.message || err}`);
     throw err;
   } finally {
     state.downloadingJdk = false;
+    state.downloadingJdkVersion = null;
+    state.downloadingJdkReason = null;
     if (showOpPanel) $('operation-panel').hidden = true;
     renderLocalJavaStatus();
   }
@@ -396,10 +612,13 @@ async function triggerLocalJavaDownload({ showOpPanel = false } = {}) {
 // ---- Dual-Engine Resolution & JAR Load/Run ----
 
 function resolveExecutionEngine() {
-  const pref = state.config.execution.engine || 'auto';
-  if (pref === 'browser-js') return 'browser-js';
-  if (pref === 'local-java') return 'local-java';
-  return (state.relay.connected && state.localJava?.available) ? 'local-java' : 'browser-js';
+  const plan = planJarExecution({
+    enginePreference: state.config.execution.engine || 'auto',
+    jarAnalysis: state.jarAnalysis,
+    relayConnected: state.relay.connected,
+    localJava: state.localJava,
+  });
+  return plan.engine;
 }
 
 async function loadJarBytes(bytes, fileName) {
@@ -436,7 +655,7 @@ async function loadJarIntoWorkerForInspection(bytes, fileName) {
   }
 }
 
-async function startCurrentJar() {
+async function startCurrentJar({ engineOverride = null } = {}) {
   if (!state.jarBytes) return;
   if (state.loading) {
     workerClient.terminate();
@@ -446,6 +665,8 @@ async function startCurrentJar() {
   state.loading = true;
   state.running = false;
   state.lastError = null;
+  state.jarAnalysis = null;
+  state.wsJdkDownloading = false;
   state.trace = [];
   state.logs = [];
   state.network = [];
@@ -457,45 +678,111 @@ async function startCurrentJar() {
 
   $('error-panel').hidden = true;
   $('operation-panel').hidden = false;
-  $('operation-message').textContent = `Preparing ${state.jarFileName}…`;
-  $('operation-progress').value = 0.08;
+  $('operation-message').textContent = `Analyzing ${state.jarFileName}…`;
+  $('operation-progress').value = 0.05;
   renderTrace();
   renderLogs();
   renderNetwork();
 
   try {
-    let targetEngine = resolveExecutionEngine();
-    if (targetEngine === 'local-java') {
+    // 1. Analyze JAR runtime requirements BEFORE picking an engine or Java version
+    try {
+      const rawAnalysis = analyzeJarForRuntime(state.jarBytes, state.jarFileName);
+      state.jarAnalysis = normalizeJarAnalysis(rawAnalysis);
+    } catch (analysisErr) {
+      state.jarAnalysis = null;
+      pushTrace({ at: Date.now(), message: `JAR analysis warning: ${analysisErr?.message || analysisErr}` });
+    }
+
+    if (state.jarAnalysis) {
+      pushTrace({
+        at: Date.now(),
+        message: `JAR analysis: ${describeJarRequirements(state.jarAnalysis)} -> recommended=${state.jarAnalysis.recommendedEngine} (OpenJDK ${state.jarAnalysis.recommendedJavaMajor})`,
+      });
+      if (state.jarAnalysis.localJavaReasons?.length) {
+        pushTrace({
+          at: Date.now(),
+          message: `JAR Local Java signals: ${state.jarAnalysis.localJavaReasons.join('; ')}`,
+        });
+      }
+      renderLocalJavaStatus({
+        preferMajor: state.jarAnalysis.recommendedEngine === 'local-java'
+          ? state.jarAnalysis.recommendedJavaMajor
+          : null,
+      });
+    }
+
+    const effectiveEnginePref = engineOverride || state.config.execution.engine || 'auto';
+
+    // Ensure relay & installed JDK status are fresh when Local Java may be selected
+    if ((effectiveEnginePref === 'local-java' || (effectiveEnginePref === 'auto' && state.jarAnalysis?.recommendedEngine === 'local-java')) && !state.relay.connected) {
+      await relayClient.probeNow({ manual: effectiveEnginePref === 'local-java' });
+    }
+    if (state.relay.connected && (!state.localJava || !Array.isArray(state.localJava.installedVersions))) {
+      await relayClient.checkLocalJava();
+    }
+
+    const plan = planJarExecution({
+      enginePreference: effectiveEnginePref,
+      jarAnalysis: state.jarAnalysis,
+      relayConnected: state.relay.connected,
+      localJava: state.localJava,
+    });
+    pushTrace({ at: Date.now(), message: plan.reason });
+
+    const cfg = buildWorkerConfig();
+
+    const bootOnLocalJava = async ({ targetMajor, downloadReason }) => {
       if (!state.relay.connected) {
         await relayClient.probeNow({ manual: true });
       }
       if (!state.relay.connected) {
-        throw new Error(
-          `Local Java engine requires the local relay at ${state.config.network.relayOrigin}. `
-          + `Run "npm run relay" (or "make start") in the repository, or switch Controls › Execution › Engine to "Browser JS VM".`
-        );
+        throw new Error(buildOfflineLocalJavaGuidance({
+          error: new Error(`Local Java engine requires the local relay at ${state.config.network.relayOrigin}.`),
+          jarAnalysis: state.jarAnalysis,
+          relayOrigin: state.config.network.relayOrigin,
+        }));
       }
-      if (!state.localJava?.available) {
-        await relayClient.checkLocalJava();
-      }
-      if (!state.localJava?.available) {
-        await triggerLocalJavaDownload({ showOpPanel: true });
-      }
-      if (!state.localJava?.available) {
-        throw new Error('Local OpenJDK 21 is still unavailable after download. Switch to Browser JS VM or check relay logs.');
-      }
-    }
 
-    const cfg = buildWorkerConfig();
-    let res;
+      await relayClient.checkLocalJava();
+      const minMajor = state.jarAnalysis?.requiredJavaMajor || 0;
+      const desiredMajor = parseJavaMajor(targetMajor)
+        || state.jarAnalysis?.recommendedJavaMajor
+        || state.localJava?.defaultMajor
+        || DEFAULT_JAVA_MAJOR;
 
-    if (targetEngine === 'local-java') {
+      let compatJdk = findCompatibleInstalledJdk(state.localJava, {
+        minMajor,
+        preferredMajor: desiredMajor,
+      });
+
+      if (!compatJdk) {
+        const dlReason = downloadReason || buildDownloadReason(state.jarAnalysis, desiredMajor);
+        await triggerLocalJavaDownload({
+          version: desiredMajor,
+          showOpPanel: true,
+          reason: dlReason,
+        });
+        compatJdk = findCompatibleInstalledJdk(state.localJava, {
+          minMajor,
+          preferredMajor: desiredMajor,
+        });
+      }
+
+      if (!compatJdk && !state.localJava?.available) {
+        throw new Error(`Local OpenJDK ${desiredMajor} is still unavailable after download. Switch to Browser JS VM or check relay logs.`);
+      }
+
+      const runMajor = compatJdk?.major || desiredMajor;
+      const runLabel = compatJdk?.version || String(runMajor);
+
       // Release Browser JS VM service bridge so Local Java tap proxy owns the port cleanly
       relayClient.setService(null);
       workerClient.terminate();
 
-      setStatus('loading', `Starting ${state.jarFileName} on Local OpenJDK 21…`);
-      $('operation-message').textContent = `Starting ${state.jarFileName} on Local OpenJDK 21…`;
+      setStatus('loading', `Starting ${state.jarFileName} on Local OpenJDK ${runLabel}…`);
+      $('operation-panel').hidden = false;
+      $('operation-message').textContent = `Starting ${state.jarFileName} on Local OpenJDK ${runLabel}…`;
       $('operation-progress').value = 0.2;
 
       const savedBps = debuggerController.storedFor(state.jarFileName);
@@ -505,58 +792,91 @@ async function startCurrentJar() {
       const inspectPromise = loadJarIntoWorkerForInspection(state.jarBytes, state.jarFileName)
         .catch((err) => { pushTrace({ at: Date.now(), message: `Code inspection preload warning: ${err?.message || err}` }); return null; });
 
-      res = await relayClient.startLocalJavaJar({
+      const started = await relayClient.startLocalJavaJar({
         bytes: state.jarBytes,
         fileName: state.jarFileName,
         config: cfg,
         debugAttach: wantDebug,
         breakpoints: savedBps,
+        javaMajor: runMajor,
+        autoDownload: true,
+        onJarAnalysis(relayAnalysis) {
+          state.jarAnalysis = mergeJarAnalyses(state.jarAnalysis, relayAnalysis);
+          renderLocalJavaStatus();
+        },
       });
 
       const inspectSummary = await inspectPromise;
+      if (started.jarAnalysis || inspectSummary?.jarAnalysis) {
+        state.jarAnalysis = mergeJarAnalyses(
+          mergeJarAnalyses(state.jarAnalysis, inspectSummary?.jarAnalysis),
+          started.jarAnalysis,
+        );
+      }
+
       state.activeEngine = 'local-java';
-      state.javaVersion = res.javaVersion || state.localJava?.version || '21';
-      state.localServiceUrl = res.serviceUrl || `http://127.0.0.1:${res.port || 8080}`;
-      state.jarSummary = res.jarSummary || inspectSummary?.jarSummary || { fileName: state.jarFileName, sizeBytes: state.jarBytes.length, totalClasses: 0, appClassesCount: 0 };
-      state.appName = res.appName || state.jarFileName.replace(/\.jar$/i, '');
-      state.port = res.port || 8080;
-      state.profiles = res.profiles || [];
-      state.properties = res.properties || {};
-      state.routes = res.routes || [];
-      state.beans = res.beans || [];
-      state.memory = res.memory || null;
-      if (res.mockStats) updateClassMockHits(res.mockStats);
+      state.javaVersion = started.javaVersion || compatJdk?.version || state.localJava?.version || String(runMajor);
+      state.javaMajor = parseJavaMajor(started.javaMajor || started.javaVersion) || runMajor;
+      state.localServiceUrl = started.serviceUrl || `http://127.0.0.1:${started.port || 8080}`;
+      state.jarSummary = started.jarSummary || inspectSummary?.jarSummary || {
+        fileName: state.jarFileName,
+        sizeBytes: state.jarBytes.length,
+        totalClasses: state.jarAnalysis?.totalClasses || 0,
+        appClassesCount: state.jarAnalysis?.appClassesCount || 0,
+        isFatJar: Boolean(state.jarAnalysis?.isFatJar),
+        mainClass: state.jarAnalysis?.mainClass || null,
+      };
+      state.appName = started.appName || state.jarFileName.replace(/\.jar$/i, '');
+      state.port = started.port || 8080;
+      state.profiles = started.profiles || [];
+      state.properties = started.properties || {};
+      state.routes = started.routes || [];
+      state.beans = started.beans || [];
+      state.memory = started.memory || null;
+      if (started.mockStats) updateClassMockHits(started.mockStats);
 
       await debuggerController.onJarStarted(state.jarFileName, {
         engine: 'local-java',
         alreadyAttached: wantDebug,
       });
-    } else {
+
+      // Refresh local JDK status in case relay downloaded/built anything during start
+      relayClient.checkLocalJava().catch(() => {});
+      return started;
+    };
+
+    const bootOnBrowserJs = async () => {
       relayClient.stopLocalJava();
       setStatus('loading', `Starting ${state.jarFileName} in Browser Web Worker…`);
+      $('operation-panel').hidden = false;
       $('operation-message').textContent = `Starting ${state.jarFileName} in Browser Web Worker…`;
       $('operation-progress').value = 0.15;
 
       const copy = state.jarBytes.slice();
-      res = await workerClient.call('loadAndRun', {
+      const started = await workerClient.call('loadAndRun', {
         bytes: copy,
         fileName: state.jarFileName,
         config: cfg,
       }, [copy.buffer]);
 
+      if (started.jarAnalysis) {
+        state.jarAnalysis = mergeJarAnalyses(state.jarAnalysis, started.jarAnalysis);
+      }
+
       state.activeEngine = 'browser-js';
       state.javaVersion = null;
+      state.javaMajor = null;
       state.localServiceUrl = null;
-      state.jarSummary = res.jarSummary;
-      state.appName = res.appName;
-      state.port = res.port;
-      state.profiles = res.profiles || [];
-      state.properties = res.properties || {};
-      state.routes = res.routes || [];
-      state.beans = res.beans || [];
-      state.memory = res.memory;
-      state.stubbedApis = res.stubbedApis || [];
-      if (res.classMocks) updateClassMockHits(res.classMocks);
+      state.jarSummary = started.jarSummary;
+      state.appName = started.appName;
+      state.port = started.port;
+      state.profiles = started.profiles || [];
+      state.properties = started.properties || {};
+      state.routes = started.routes || [];
+      state.beans = started.beans || [];
+      state.memory = started.memory;
+      state.stubbedApis = started.stubbedApis || [];
+      if (started.classMocks) updateClassMockHits(started.classMocks);
 
       await debuggerController.onJarStarted(state.jarFileName, {
         engine: 'browser-js',
@@ -569,6 +889,53 @@ async function startCurrentJar() {
         port: state.port,
         routes: state.routes,
       });
+      return started;
+    };
+
+    let res;
+    if (plan.engine === 'local-java') {
+      res = await bootOnLocalJava({
+        targetMajor: plan.targetJavaMajor,
+        downloadReason: plan.downloadReason,
+      });
+    } else if (plan.exceedsBrowserVmJava && !state.relay.connected) {
+      const reqVer = state.jarAnalysis?.requiredJavaMajor || plan.targetJavaMajor;
+      const err = new Error(
+        `JAR requires Java ${reqVer} bytecode (classfile major ${state.jarAnalysis?.maxClassMajor || '?'}) `
+        + `which exceeds Browser JS VM's Java 21 limit.`
+      );
+      err.name = 'UnsupportedClassVersionError';
+      throw err;
+    } else {
+      try {
+        res = await bootOnBrowserJs();
+      } catch (vmErr) {
+        const recoverable = isRecoverableBrowserVmError(vmErr);
+        const canAutoRecover = effectiveEnginePref === 'auto'
+          && recoverable
+          && state.relay.connected
+          && (!state.jarAnalysis || state.jarAnalysis.canRunOnLocalJava);
+
+        if (canAutoRecover) {
+          const targetMajor = state.jarAnalysis?.recommendedJavaMajor || DEFAULT_JAVA_MAJOR;
+          const recoveryReason = buildDownloadReason(
+            state.jarAnalysis,
+            targetMajor,
+            `Browser JS VM hit missing JDK API (${vmErr?.message || 'unimplemented API'})`,
+          );
+          pushTrace({
+            at: Date.now(),
+            message: `Auto recovery: Browser JS VM failed (${vmErr?.message || vmErr}) — downloading/using Local OpenJDK ${targetMajor} instead.`,
+          });
+          setStatus('loading', `Browser JS VM hit an unimplemented JDK API — switching to Local OpenJDK ${targetMajor}…`);
+          res = await bootOnLocalJava({
+            targetMajor,
+            downloadReason: recoveryReason,
+          });
+        } else {
+          throw vmErr;
+        }
+      }
     }
 
     state.loading = false;
@@ -588,7 +955,7 @@ async function startCurrentJar() {
     renderEngineLabel();
     const bootLabel = res.bootMs !== undefined ? ` (booted in ${res.bootMs}ms)` : '';
     const engineSummary = state.activeEngine === 'local-java'
-      ? `Local OpenJDK ${state.javaVersion || '21'} at ${state.localServiceUrl}`
+      ? `Local OpenJDK ${state.javaVersion || state.javaMajor || DEFAULT_JAVA_MAJOR} at ${state.localServiceUrl}`
       : `Browser Web Worker on virtual port :${state.port}`;
     setStatus('ok', `${state.appName} running on ${engineSummary}${bootLabel}`);
 
@@ -597,6 +964,7 @@ async function startCurrentJar() {
     renderBeans();
     renderControlsSummary();
     renderRelayStatus();
+    renderLocalJavaStatus();
 
     const totalClasses = state.jarSummary?.appClassesCount ?? state.jarSummary?.totalClasses;
     $('dock-count-code').textContent = totalClasses ? String(totalClasses) : 'ready';
@@ -610,11 +978,13 @@ async function startCurrentJar() {
     state.loading = false;
     state.running = false;
     state.activeEngine = null;
+    state.wsJdkDownloading = false;
     $('operation-panel').hidden = true;
     relayClient.setService(null);
     relayClient.stopLocalJava();
     debuggerController.onJarStopped();
     renderEngineLabel();
+    renderLocalJavaStatus();
     showError(err);
   }
 }
@@ -630,6 +1000,7 @@ function stopService() {
   state.activeEngine = null;
   state.localServiceUrl = null;
   state.javaVersion = null;
+  state.javaMajor = null;
   $('workbench').hidden = true;
   $('empty-preview').hidden = false;
   $('btn-stop').disabled = true;
@@ -645,7 +1016,7 @@ function stopService() {
 function renderEngineLabel() {
   const el = $('execution-engine');
   if (state.activeEngine === 'local-java') {
-    el.textContent = `Local OpenJDK ${state.javaVersion || '21'} · JDWP`;
+    el.textContent = `Local OpenJDK ${state.javaVersion || state.javaMajor || DEFAULT_JAVA_MAJOR} · JDWP`;
     el.classList.add('is-local-java');
   } else {
     el.textContent = 'JVM Bytecode VM · Web Worker';
@@ -919,13 +1290,14 @@ function renderRelayStatus() {
     const firstGet = state.routes.find((rt) => rt.httpMethod === 'GET' && !rt.uri.includes('{'));
     const samplePath = firstGet ? firstGet.uri : '/health';
     const fullUrl = `${svcUrl}${samplePath}`;
-    sum.textContent = `JDK :${state.port}`;
-    note.innerHTML = `Connected to <code>${esc(r.relayOrigin)}</code> (v${esc(r.version)}). Local OpenJDK ${esc(state.javaVersion || '21')} running at <code>${esc(svcUrl)}</code>.`;
+    const verLabel = state.javaVersion || state.javaMajor || DEFAULT_JAVA_MAJOR;
+    sum.textContent = `JDK ${state.javaMajor || DEFAULT_JAVA_MAJOR} :${state.port}`;
+    note.innerHTML = `Connected to <code>${esc(r.relayOrigin)}</code> (v${esc(r.version)}). Local OpenJDK ${esc(verLabel)} running at <code>${esc(svcUrl)}</code>.`;
     chip.hidden = false;
-    chip.textContent = `Local Java · ${svcUrl.replace(/^http:\/\//, '')}`;
+    chip.textContent = `Local Java ${state.javaMajor || DEFAULT_JAVA_MAJOR} · ${svcUrl.replace(/^http:\/\//, '')}`;
     chip.href = fullUrl;
     banner.classList.add('is-exposed');
-    $('exposure-title').textContent = `Local OpenJDK ${state.javaVersion || '21'} running at ${svcUrl}`;
+    $('exposure-title').textContent = `Local OpenJDK ${verLabel} running at ${svcUrl}`;
     $('exposure-detail').innerHTML = `<code>curl -i ${esc(fullUrl)}</code> · real Micronaut JVM process with JDWP debugger &amp; DI class mocking agent.`;
     openBtn.hidden = false;
     openBtn.href = fullUrl;
@@ -965,7 +1337,7 @@ function renderRelayStatus() {
     openBtn.hidden = true;
   } else {
     sum.textContent = 'offline';
-    note.innerHTML = `Relay not found at <code>${esc(r.relayOrigin)}</code>. Run <code>npm run relay</code> (or <code>make start</code>) to expose services on <code>127.0.0.1</code> and enable Local OpenJDK 21.`;
+    note.innerHTML = `Relay not found at <code>${esc(r.relayOrigin)}</code>. Run <code>npm run relay</code> (or <code>make start</code>) to expose services on <code>127.0.0.1</code> and enable auto-downloaded Local OpenJDK runners.`;
     chip.hidden = true;
     banner.classList.remove('is-exposed');
     $('exposure-title').textContent = `Running inside Web Worker (virtual port :${state.port})`;
@@ -1165,6 +1537,7 @@ function onConfigMutated() {
   saveConfig();
   renderRuleLists();
   renderControlsSummary();
+  renderLocalJavaStatus();
   pushConfigToWorker();
   relayClient.configure({
     relayOrigin: state.config.network.relayOrigin,
@@ -1180,7 +1553,7 @@ function defaultJavaMockTemplate(fqcn) {
   const pkg = dot > 0 ? clean.slice(0, dot) : '';
   const cls = dot > 0 ? clean.slice(dot + 1) : clean;
   const mockCls = `${cls}LabMock`;
-  return `${pkg ? `package ${pkg};\n\n` : ''}// Compiled in-process via OpenJDK 21 and injected in place of ${clean}\npublic class ${mockCls} extends ${cls} {\n    // Override methods here or implement the target interface\n}\n`;
+  return `${pkg ? `package ${pkg};\n\n` : ''}// Compiled in-process via Local OpenJDK and injected in place of ${clean}\npublic class ${mockCls} extends ${cls} {\n    // Override methods here or implement the target interface\n}\n`;
 }
 
 function openClassMockModal(editIndex = -1, preset = {}) {
@@ -1209,7 +1582,7 @@ function openClassMockModal(editIndex = -1, preset = {}) {
       <select id="cm-mode" name="mode">
         <option value="stub">Stub — replace bean (skips real constructor &amp; broken dependencies)</option>
         <option value="spy">Spy — wrap real bean (intercept configured methods, delegate the rest)</option>
-        <option value="source">Custom Java Source — compile &amp; inject via Local Java (OpenJDK 21)</option>
+        <option value="source">Custom Java Source — compile &amp; inject via Local Java (OpenJDK)</option>
       </select>
     </div>
     <div id="cm-methods-section" class="modal-field modal-wide">
@@ -1225,7 +1598,7 @@ function openClassMockModal(editIndex = -1, preset = {}) {
     <div id="cm-source-section" class="modal-field modal-wide" hidden>
       <label for="cm-java-source">Java source code (compiled in-process on Local Java)</label>
       <textarea id="cm-java-source" name="javaSource" rows="10" spellcheck="false"></textarea>
-      <p class="cp-note">Note: Custom Java Source compilation requires the Local Java (OpenJDK 21) engine. In Browser JS VM mode it reports an explicit requirement rather than faking execution.</p>
+      <p class="cp-note">Note: Custom Java Source compilation requires the Local Java (OpenJDK) engine. In Browser JS VM mode it reports an explicit requirement rather than faking execution.</p>
     </div>
   </div>
   <div class="modal-actions">
@@ -1444,6 +1817,7 @@ function diagnosticsPayload() {
     engine: state.activeEngine || resolveExecutionEngine(),
     javaVersion: state.javaVersion || state.localJava?.version || null,
     jarSummary: state.jarSummary,
+    jarAnalysis: state.jarAnalysis,
     status: state.running ? 'running' : state.lastError ? 'error' : 'inactive',
     appName: state.appName,
     port: state.port,
@@ -1458,6 +1832,7 @@ function diagnosticsPayload() {
     debuggerState: debuggerController.state(),
     networkStats: netStats,
     relayState: state.relay,
+    localJava: state.localJava,
     lastError: state.lastError,
     recentTrace: state.trace,
     recentLogs: state.logs,
@@ -1467,8 +1842,51 @@ function diagnosticsPayload() {
 function showError(err) {
   state.lastError = err;
   setStatus('error', err?.message || 'Execution error');
-  $('error-title').textContent = err?.name === 'UnsatisfiedApiError' ? 'Unimplemented API encountered' : 'Execution failed';
-  $('error-message').textContent = err?.message || String(err);
+
+  const retryBtn = $('error-retry-local-java');
+  const copyRelayBtn = $('error-copy-relay');
+  retryBtn.hidden = true;
+  copyRelayBtn.hidden = true;
+
+  const recoverable = isRecoverableBrowserVmError(err);
+  const analysis = state.jarAnalysis;
+  const canRunLocally = !analysis || analysis.canRunOnLocalJava;
+  const needsLocalJava = Boolean(
+    (analysis?.recommendedEngine === 'local-java' && canRunLocally)
+    || (recoverable && canRunLocally),
+  );
+  const recMajor = analysis?.recommendedJavaMajor || DEFAULT_JAVA_MAJOR;
+
+  let title = err?.name === 'UnsatisfiedApiError'
+    ? 'Unimplemented API encountered'
+    : err?.name === 'UnsupportedClassVersionError'
+      ? `Java ${analysis?.requiredJavaMajor || recMajor} runner required`
+      : 'Execution failed';
+  let message = err?.message || String(err);
+
+  if (needsLocalJava && !state.relay.connected) {
+    if (!message.includes('npm run relay') && !message.includes('make start')) {
+      message = buildOfflineLocalJavaGuidance({
+        error: err,
+        jarAnalysis: analysis,
+        relayOrigin: state.config.network.relayOrigin,
+      });
+    }
+    copyRelayBtn.hidden = false;
+  } else if (needsLocalJava && state.relay.connected && state.activeEngine !== 'local-java' && state.jarBytes) {
+    const compat = findCompatibleInstalledJdk(state.localJava, {
+      minMajor: analysis?.requiredJavaMajor || 0,
+      preferredMajor: recMajor,
+    });
+    retryBtn.hidden = false;
+    retryBtn.textContent = compat
+      ? `Run on Local Java (OpenJDK ${compat.major})`
+      : `Download OpenJDK ${recMajor} & Run on Local Java`;
+    message = `${message}\n\nLocal relay is connected — click "${retryBtn.textContent}" to run this JAR on a full OpenJDK ${compat?.major || recMajor} runtime.`;
+  }
+
+  $('error-title').textContent = title;
+  $('error-message').textContent = message;
   const detail = buildDiagnosticsReport(diagnosticsPayload());
   $('error-detail').textContent = detail;
   $('error-detail').hidden = false;
@@ -1610,6 +2028,13 @@ $('error-summary').addEventListener('click', openSummary);
 $('summary-copy').addEventListener('click', copyDiagnostics);
 $('summary-close').addEventListener('click', () => { $('summary-overlay').hidden = true; });
 $('error-close').addEventListener('click', () => { $('error-panel').hidden = true; });
+$('error-retry-local-java').addEventListener('click', () => {
+  $('error-panel').hidden = true;
+  startCurrentJar({ engineOverride: 'local-java' });
+});
+$('error-copy-relay').addEventListener('click', () => {
+  copyText('make start', 'Copied: make start (or run "npm run relay")');
+});
 
 $('btn-copy-curl').addEventListener('click', () => {
   const base = state.localServiceUrl || state.relay.serviceUrl || `http://127.0.0.1:${state.port}`;
@@ -1657,8 +2082,14 @@ bindInput('exec-tolerant', (el) => { state.config.execution.tolerantMode = el.va
 bindInput('exec-budget', (el) => { state.config.execution.maxInstructions = parseInt(el.value, 10) || 25000000; });
 bindInput('exec-heap', (el) => { state.config.execution.maxHeapObjects = parseInt(el.value, 10) || 500000; });
 
+$('jdk-download-version').addEventListener('change', () => {
+  renderLocalJavaStatus();
+});
 $('btn-download-jdk').addEventListener('click', () => {
-  triggerLocalJavaDownload({ showOpPanel: false }).catch((err) => showError(err));
+  const ver = parseJavaMajor($('jdk-download-version')?.value) || DEFAULT_JAVA_MAJOR;
+  const alreadyInstalled = Boolean(state.localJava?.installedVersions?.some((v) => v.major === ver));
+  triggerLocalJavaDownload({ version: ver, force: alreadyInstalled, showOpPanel: false })
+    .catch((err) => showError(err));
 });
 $('btn-check-jdk').addEventListener('click', async () => {
   await relayClient.probeNow({ manual: true });
@@ -1790,6 +2221,8 @@ window.micronautLabDebugger = debuggerController;
 window.__micronautLab = {
   state,
   loadJarFromUrl,
+  startCurrentJar,
+  triggerLocalJavaDownload,
   sendTesterRequest,
   openDock,
   selectEndpoint,

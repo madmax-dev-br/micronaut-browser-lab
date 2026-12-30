@@ -12,7 +12,7 @@ import java.util.*;
 import java.util.stream.Stream;
 
 /**
- * Zero-dependency JSON parser, serializer, and Java type coercer for Java 21.
+ * Zero-dependency JSON parser, serializer, and Java type coercer for Java 17+.
  */
 public final class JsonCodec {
     private JsonCodec() {}

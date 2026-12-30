@@ -4,6 +4,7 @@ import { formatJavaStack } from './jvm/runtime-types.js';
 
 export function buildDiagnosticsReport({
   jarSummary = null,
+  jarAnalysis = null,
   status = 'inactive',
   engine = 'browser-js',
   javaVersion = null,
@@ -20,6 +21,7 @@ export function buildDiagnosticsReport({
   debuggerState = null,
   networkStats = {},
   relayState = null,
+  localJava = null,
   lastError = null,
   recentTrace = [],
   recentLogs = [],
@@ -32,6 +34,41 @@ export function buildDiagnosticsReport({
   if (jarSummary) {
     lines.push(`JAR: ${jarSummary.fileName} (${formatBytes(jarSummary.sizeBytes)}, ${jarSummary.totalClasses} classes, ${jarSummary.appClassesCount} app classes, fatJar=${jarSummary.isFatJar})`);
     lines.push(`Main-Class: ${jarSummary.mainClass || '(none)'}`);
+  } else if (jarAnalysis) {
+    lines.push(`JAR: ${jarAnalysis.fileName || '(unknown)'} (${formatBytes(jarAnalysis.sizeBytes || 0)}, ${jarAnalysis.totalClasses || 0} classes, ${jarAnalysis.appClassesCount || 0} app classes, fatJar=${Boolean(jarAnalysis.isFatJar)})`);
+    lines.push(`Main-Class: ${jarAnalysis.mainClass || '(none)'}`);
+  }
+  if (jarAnalysis) {
+    const reqJava = jarAnalysis.requiredJavaMajor || jarAnalysis.javaRelease || null;
+    const recJava = jarAnalysis.recommendedJavaMajor || null;
+    const majorPart = jarAnalysis.maxClassMajor ? ` (class major ${jarAnalysis.maxClassMajor})` : '';
+    const fatPart = jarAnalysis.isFatJar && jarAnalysis.mainClass
+      ? 'runnable fat JAR'
+      : (jarAnalysis.isFatJar ? 'fat JAR (no Main-Class)' : 'thin JAR');
+    const svcCount = jarAnalysis.serviceFilesCount ?? (Array.isArray(jarAnalysis.serviceFiles) ? jarAnalysis.serviceFiles.length : 0);
+    const provCount = jarAnalysis.serviceProvidersCount || 0;
+    const slPart = jarAnalysis.hasServiceLoader
+      ? `yes (${svcCount} service file${svcCount === 1 ? '' : 's'}, ${provCount} provider${provCount === 1 ? '' : 's'})`
+      : 'no';
+    lines.push(
+      `JAR Analysis: ${fatPart}`
+      + ` · bytecode=${reqJava ? `Java ${reqJava}${majorPart}` : 'unknown'}`
+      + ` · recommended=${jarAnalysis.recommendedEngine || 'browser-js'}${recJava ? ` (OpenJDK ${recJava})` : ''}`
+    );
+    lines.push(
+      `JAR Capabilities: ServiceLoader=${slPart}`
+      + ` · MicronautRuntime=${jarAnalysis.hasMicronautRuntime ? 'yes' : 'no'}`
+      + ` · Netty=${jarAnalysis.hasNetty ? 'yes' : 'no'}`
+    );
+    const reasons = Array.isArray(jarAnalysis.localJavaReasons) && jarAnalysis.localJavaReasons.length
+      ? jarAnalysis.localJavaReasons
+      : (Array.isArray(jarAnalysis.reasons) ? jarAnalysis.reasons : []);
+    if (reasons.length) {
+      lines.push(`JAR Local Java Reasons: ${reasons.join('; ')}`);
+    }
+    if (Array.isArray(jarAnalysis.detectedApis) && jarAnalysis.detectedApis.length) {
+      lines.push(`JAR Detected APIs: ${jarAnalysis.detectedApis.join(', ')}`);
+    }
   }
   lines.push(`Service: ${appName || '(none)'} · virtual port ${port} · profiles=[${profiles.join(', ')}]`);
   lines.push(`Execution: engine=${engine || 'browser-js'} · tolerantMode=${tolerantMode}`);
@@ -53,6 +90,18 @@ export function buildDiagnosticsReport({
   if (relayState) {
     lines.push(`Local Relay: ${relayState.connected ? `connected (${relayState.relayOrigin})` : 'disconnected'}`);
     lines.push(`Machine Endpoint: ${relayState.serviceUrl || 'not exposed'}`);
+  }
+  const lj = localJava || relayState?.localJava || null;
+  if (lj) {
+    const installed = Array.isArray(lj.installedVersions) ? lj.installedVersions : [];
+    const installedStr = installed.length
+      ? installed.map((v) => `JDK ${v.major} (${v.version || v.major}, ${v.source || 'local-jdk'})`).join(', ')
+      : (lj.available ? `JDK ${lj.major || lj.version || 21} (${lj.source || 'local-jdk'})` : 'none');
+    const supportedStr = Array.isArray(lj.supportedMajors) && lj.supportedMajors.length
+      ? lj.supportedMajors.join(', ')
+      : '17, 21, 25';
+    const dlPart = lj.downloading ? ` · downloading=JDK ${lj.downloadingVersion || 21}` : '';
+    lines.push(`Local Java Runners: installed=[${installedStr}] · supported=[${supportedStr}]${dlPart}`);
   }
   if (memory) {
     if (Number.isFinite(memory.heapObjects)) {
@@ -154,6 +203,18 @@ export function buildCompactSummary(data) {
   out.push(`MICRONAUT BROWSER LAB · ${String(data.status || 'inactive').toUpperCase()}`);
   out.push(`ENGINE: ${data.engine || 'browser-js'}${data.javaVersion ? ` (Java ${data.javaVersion})` : ''}`);
   if (data.jarSummary) out.push(`JAR: ${data.jarSummary.fileName} (${data.jarSummary.appClassesCount} app classes)`);
+  if (data.jarAnalysis) {
+    const a = data.jarAnalysis;
+    const req = a.requiredJavaMajor || a.javaRelease || '?';
+    const rec = a.recommendedJavaMajor || 21;
+    const kind = a.isFatJar && a.mainClass ? 'fat' : 'thin';
+    const sl = a.hasServiceLoader ? 'ServiceLoader' : 'no-ServiceLoader';
+    out.push(`JAR ANALYSIS: Java ${req} (${kind}, ${sl}) -> rec=${a.recommendedEngine || 'browser-js'} (JDK ${rec})`);
+  }
+  const lj = data.localJava || data.relayState?.localJava || null;
+  if (lj && Array.isArray(lj.installedVersions) && lj.installedVersions.length) {
+    out.push(`LOCAL JDKS: ${lj.installedVersions.map((v) => `JDK ${v.major}(${v.source || 'local'})`).join(', ')}`);
+  }
   out.push(`SERVICE: ${data.appName || '-'} · port ${data.port} · exposed=${data.relayState?.serviceUrl || 'none'}`);
   out.push(`ROUTES: ${data.routes?.length || 0} · BEANS: ${data.beans?.length || 0} · TOLERANT: ${data.tolerantMode}`);
   if (data.memory) {

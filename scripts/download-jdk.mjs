@@ -1,13 +1,16 @@
 #!/usr/bin/env node
-// Standalone zero-dependency OpenJDK 21 (Adoptium Temurin) local installer.
-// Downloads and verifies OpenJDK 21 JDK into <repo>/.local-jdk/ for the current OS/arch.
+// Standalone zero-dependency OpenJDK LTS (Adoptium Temurin) local multi-version installer.
+// Downloads and verifies OpenJDK 17 / 21 / 25 JDK into <repo>/.local-jdk/jdk-<major>/
+// (while remaining backward-compatible with an existing root <repo>/.local-jdk/ installation).
 //
 // Flags:
-//   --check           Verify whether .local-jdk is installed and valid (exit 0 if yes, 1 if no)
-//   --json            Print status/result as JSON to stdout
-//   --progress-json   Emit NDJSON progress lines { phase, progress, detail } to stdout
-//   --force           Re-download even if already installed
-//   --dir <path>      Override destination directory (defaults to <repo>/.local-jdk)
+//   --version <major>  Java LTS major version to install/check (17, 21, 25; default: 21)
+//   --list             List all locally installed OpenJDK versions
+//   --check            Verify whether local JDK (or --version <major>) is installed (exit 0 if yes, 1 if no)
+//   --json             Print status/result as JSON to stdout
+//   --progress-json    Emit NDJSON progress lines { t, phase, progress, detail, version } to stdout
+//   --force            Re-download even if already installed
+//   --dir <path>       Override base destination directory (defaults to <repo>/.local-jdk)
 
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -17,32 +20,51 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const DEFAULT_JDK_DIR = process.env.MLAB_LOCAL_JDK_DIR
+export const DEFAULT_JDK_DIR = process.env.MLAB_LOCAL_JDK_DIR
   ? resolve(process.env.MLAB_LOCAL_JDK_DIR)
   : resolve(REPO_ROOT, '.local-jdk');
 
-const ADOPTIUM_API_BASE = 'https://api.adoptium.net/v3/assets/latest/21/hotspot';
+export const SUPPORTED_MAJORS = [17, 21, 25];
+export const DEFAULT_MAJOR = 21;
+
+const ADOPTIUM_API_ORIGIN = 'https://api.adoptium.net/v3/assets/latest';
 const META_FILENAME = 'jdk-meta.json';
+const VERSION_CONTAINER_RE = /^jdk-(\d+)$/;
+
+export function normalizeMajor(value, fallback = DEFAULT_MAJOR) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const num = Number(value);
+  if (!Number.isInteger(num) || !SUPPORTED_MAJORS.includes(num)) {
+    throw new Error(
+      `Unsupported OpenJDK major version "${value}". Supported LTS versions: ${SUPPORTED_MAJORS.join(', ')}`
+    );
+  }
+  return num;
+}
+
+export function versionDirFor(jdkDir = DEFAULT_JDK_DIR, major = DEFAULT_MAJOR) {
+  return join(jdkDir, `jdk-${normalizeMajor(major)}`);
+}
 
 export function resolvePlatformTarget(platform = process.platform, arch = process.arch) {
   let os;
   if (platform === 'darwin') os = 'mac';
   else if (platform === 'linux') os = 'linux';
   else if (platform === 'win32') os = 'windows';
-  else throw new Error(`Unsupported OS for local OpenJDK 21 download: ${platform}`);
+  else throw new Error(`Unsupported OS for local OpenJDK download: ${platform}`);
 
   let cpu;
   if (arch === 'arm64' || arch === 'aarch64') cpu = 'aarch64';
   else if (arch === 'x64' || arch === 'amd64') cpu = 'x64';
-  else throw new Error(`Unsupported CPU architecture for local OpenJDK 21 download: ${arch}`);
+  else throw new Error(`Unsupported CPU architecture for local OpenJDK download: ${arch}`);
 
   if (os === 'windows' && cpu !== 'x64') {
     throw new Error(`Unsupported Windows architecture: ${arch} (supported: x64)`);
@@ -55,7 +77,8 @@ function exeName(base, isWindows = process.platform === 'win32') {
   return isWindows ? `${base}.exe` : base;
 }
 
-export function locateJdkHomeInDir(rootDir, isWindows = process.platform === 'win32') {
+// Locate a single JDK home directly inside `rootDir` (without descending into multi-version `jdk-<major>` containers).
+export function locateSingleJdkHome(rootDir, isWindows = process.platform === 'win32') {
   if (!rootDir || !existsSync(rootDir)) return null;
   const javaExe = exeName('java', isWindows);
   const javacExe = exeName('javac', isWindows);
@@ -79,11 +102,12 @@ export function locateJdkHomeInDir(rootDir, isWindows = process.platform === 'wi
   if (hasBins(rootDir)) return rootDir;
   if (hasBins(join(rootDir, 'Contents', 'Home'))) return join(rootDir, 'Contents', 'Home');
 
-  // 3. One-level nested directory (extracted tarball/zip root)
+  // 3. One-level nested extracted archive root (e.g. jdk-21.0.13.1+2[/Contents/Home]),
+  // skipping multi-version container dirs like `jdk-17`, `jdk-21`, `jdk-25`.
   let entries = [];
   try { entries = readdirSync(rootDir, { withFileTypes: true }); } catch { return null; }
   for (const ent of entries) {
-    if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+    if ((!ent.isDirectory() && !ent.isSymbolicLink()) || ent.name.startsWith('.') || VERSION_CONTAINER_RE.test(ent.name)) continue;
     const sub = join(rootDir, ent.name);
     if (hasBins(sub)) return sub;
     const macHome = join(sub, 'Contents', 'Home');
@@ -117,70 +141,156 @@ export function probeJavaBinary(javaBin, javacBin) {
   };
 }
 
-export function inspectLocalJdk(jdkDir = DEFAULT_JDK_DIR) {
+// Discover all valid local JDKs under `jdkDir`: both versioned `.local-jdk/jdk-<major>/`
+// and legacy root `.local-jdk/` installations, deduplicated by major (preferring versioned layout).
+export function listLocalJdks(jdkDir = DEFAULT_JDK_DIR) {
+  if (!jdkDir || !existsSync(jdkDir)) return [];
   const isWindows = process.platform === 'win32';
-  const javaHome = locateJdkHomeInDir(jdkDir, isWindows);
-  if (!javaHome) {
-    return {
-      available: false,
-      source: 'none',
-      version: null,
-      javaHome: null,
-      javaBin: null,
-      javacBin: null,
-      platform: process.platform,
-      arch: process.arch,
-    };
+  const byMajor = new Map();
+
+  const probeCandidate = (javaHome, layout) => {
+    if (!javaHome) return;
+    const javaBin = join(javaHome, 'bin', exeName('java', isWindows));
+    const javacBin = join(javaHome, 'bin', exeName('javac', isWindows));
+    const probe = probeJavaBinary(javaBin, javacBin);
+    if (!probe || probe.major < 1) return;
+    if (!byMajor.has(probe.major) || layout === 'versioned') {
+      byMajor.set(probe.major, {
+        major: probe.major,
+        version: probe.version,
+        source: 'local-jdk',
+        localInstalled: true,
+        javaHome,
+        javaBin,
+        javacBin,
+        layout,
+      });
+    }
+  };
+
+  // 1. Scan multi-version subdirectories: <jdkDir>/jdk-<major>/
+  let entries = [];
+  try { entries = readdirSync(jdkDir, { withFileTypes: true }); } catch { entries = []; }
+  for (const ent of entries) {
+    if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
+    if (!VERSION_CONTAINER_RE.test(ent.name)) continue;
+    const home = locateSingleJdkHome(join(jdkDir, ent.name), isWindows);
+    probeCandidate(home, 'versioned');
   }
-  const javaBin = join(javaHome, 'bin', exeName('java', isWindows));
-  const javacBin = join(javaHome, 'bin', exeName('javac', isWindows));
-  const probe = probeJavaBinary(javaBin, javacBin);
-  if (!probe) {
+
+  // 2. Scan legacy root layout: <jdkDir>/jdk-meta.json or <jdkDir>/jdk-21.0.x[/Contents/Home]
+  const legacyHome = locateSingleJdkHome(jdkDir, isWindows);
+  if (legacyHome) {
+    probeCandidate(legacyHome, 'legacy-root');
+  }
+
+  return [...byMajor.values()].sort((a, b) => a.major - b.major);
+}
+
+export function locateJdkHomeInDir(rootDir, isWindows = process.platform === 'win32', { version = null } = {}) {
+  if (!rootDir || !existsSync(rootDir)) return null;
+  if (version !== null && version !== undefined) {
+    const targetMajor = Number(version);
+    const versionedHome = locateSingleJdkHome(join(rootDir, `jdk-${targetMajor}`), isWindows);
+    if (versionedHome) return versionedHome;
+    const legacyHome = locateSingleJdkHome(rootDir, isWindows);
+    if (legacyHome) {
+      const probe = probeJavaBinary(
+        join(legacyHome, 'bin', exeName('java', isWindows)),
+        join(legacyHome, 'bin', exeName('javac', isWindows))
+      );
+      if (probe && probe.major === targetMajor) return legacyHome;
+    }
+    return null;
+  }
+
+  // Prefer default major versioned dir, then legacy root, then highest versioned dir
+  const defaultVersioned = locateSingleJdkHome(join(rootDir, `jdk-${DEFAULT_MAJOR}`), isWindows);
+  if (defaultVersioned) return defaultVersioned;
+
+  const legacyHome = locateSingleJdkHome(rootDir, isWindows);
+  if (legacyHome) return legacyHome;
+
+  let entries = [];
+  try { entries = readdirSync(rootDir, { withFileTypes: true }); } catch { return null; }
+  const versionDirs = entries
+    .filter((e) => (e.isDirectory() || e.isSymbolicLink()) && VERSION_CONTAINER_RE.test(e.name))
+    .map((e) => ({ name: e.name, major: parseInt(e.name.slice(4), 10) }))
+    .sort((a, b) => b.major - a.major);
+
+  for (const vd of versionDirs) {
+    const home = locateSingleJdkHome(join(rootDir, vd.name), isWindows);
+    if (home) return home;
+  }
+  return null;
+}
+
+export function inspectLocalJdk(jdkDir = DEFAULT_JDK_DIR, { version = null } = {}) {
+  const installed = listLocalJdks(jdkDir);
+  let selected = null;
+  if (version !== null && version !== undefined) {
+    const targetMajor = normalizeMajor(version);
+    selected = installed.find((j) => j.major === targetMajor) || null;
+  } else {
+    selected = installed.find((j) => j.major === DEFAULT_MAJOR)
+      || (installed.length ? installed[installed.length - 1] : null);
+  }
+
+  const base = {
+    platform: process.platform,
+    arch: process.arch,
+    defaultMajor: DEFAULT_MAJOR,
+    supportedMajors: [...SUPPORTED_MAJORS],
+    installedVersions: installed,
+  };
+
+  if (!selected) {
     return {
       available: false,
       source: 'none',
       version: null,
+      major: 0,
       javaHome: null,
       javaBin: null,
       javacBin: null,
-      platform: process.platform,
-      arch: process.arch,
+      ...base,
     };
   }
   return {
     available: true,
     source: 'local-jdk',
-    version: probe.version,
-    major: probe.major,
-    javaHome,
-    javaBin,
-    javacBin,
-    platform: process.platform,
-    arch: process.arch,
+    version: selected.version,
+    major: selected.major,
+    javaHome: selected.javaHome,
+    javaBin: selected.javaBin,
+    javacBin: selected.javacBin,
+    layout: selected.layout,
+    ...base,
   };
 }
 
-async function fetchReleaseMetadata({ os, arch }) {
-  const url = `${ADOPTIUM_API_BASE}?image_type=jdk&os=${encodeURIComponent(os)}&architecture=${encodeURIComponent(arch)}&vendor=eclipse`;
+async function fetchReleaseMetadata({ os, arch, major = DEFAULT_MAJOR }) {
+  const url = `${ADOPTIUM_API_ORIGIN}/${major}/hotspot?image_type=jdk&os=${encodeURIComponent(os)}&architecture=${encodeURIComponent(arch)}&vendor=eclipse`;
   const resp = await fetch(url, {
-    headers: { Accept: 'application/json', 'User-Agent': 'micronaut-browser-lab/0.1' },
+    headers: { Accept: 'application/json', 'User-Agent': 'micronaut-browser-lab/0.2' },
     signal: AbortSignal.timeout(30000),
   });
   if (!resp.ok) {
-    throw new Error(`Adoptium API returned HTTP ${resp.status} for ${os}/${arch}`);
+    throw new Error(`Adoptium API returned HTTP ${resp.status} for OpenJDK ${major} (${os}/${arch})`);
   }
   const list = await resp.json();
   if (!Array.isArray(list) || list.length === 0) {
-    throw new Error(`No Adoptium Temurin OpenJDK 21 assets found for ${os}/${arch}`);
+    throw new Error(`No Adoptium Temurin OpenJDK ${major} assets found for ${os}/${arch}`);
   }
   const asset = list.find((a) => a?.binary?.package?.link && a?.binary?.package?.checksum) || list[0];
   const pkg = asset?.binary?.package;
   if (!pkg?.link || !pkg?.checksum) {
-    throw new Error('Adoptium release metadata is missing package link or SHA-256 checksum');
+    throw new Error(`Adoptium release metadata for OpenJDK ${major} is missing package link or SHA-256 checksum`);
   }
   return {
-    releaseName: asset.release_name || asset.version?.openjdk_version || 'jdk-21',
-    openjdkVersion: asset.version?.openjdk_version || asset.release_name || '21',
+    major,
+    releaseName: asset.release_name || asset.version?.openjdk_version || `jdk-${major}`,
+    openjdkVersion: asset.version?.openjdk_version || asset.release_name || String(major),
     name: pkg.name,
     link: pkg.link,
     checksum: String(pkg.checksum).trim().toLowerCase(),
@@ -188,13 +298,13 @@ async function fetchReleaseMetadata({ os, arch }) {
   };
 }
 
-async function downloadAndHash(url, destPath, expectedSize, onProgress) {
+async function downloadAndHash(url, destPath, expectedSize, major, onProgress) {
   const resp = await fetch(url, {
-    headers: { 'User-Agent': 'micronaut-browser-lab/0.1' },
+    headers: { 'User-Agent': 'micronaut-browser-lab/0.2' },
     redirect: 'follow',
   });
   if (!resp.ok || !resp.body) {
-    throw new Error(`Failed to download OpenJDK archive: HTTP ${resp.status}`);
+    throw new Error(`Failed to download OpenJDK ${major} archive: HTTP ${resp.status}`);
   }
   const totalBytes = Number(resp.headers.get('content-length')) || expectedSize || 0;
   const hash = createHash('sha256');
@@ -224,7 +334,7 @@ async function downloadAndHash(url, destPath, expectedSize, onProgress) {
         const frac = totalBytes > 0 ? Math.min(1, downloaded / totalBytes) : 0;
         const mb = (downloaded / (1024 * 1024)).toFixed(1);
         const totalMb = totalBytes > 0 ? ` / ${(totalBytes / (1024 * 1024)).toFixed(1)} MiB` : ' MiB';
-        onProgress('downloading', 0.1 + frac * 0.65, `Downloading OpenJDK 21 (${mb}${totalMb})…`);
+        onProgress('downloading', 0.1 + frac * 0.65, `Downloading OpenJDK ${major} (${mb}${totalMb})…`);
       }
     }
     await new Promise((res, rej) => {
@@ -264,30 +374,34 @@ function extractArchive(archivePath, destDir, isWindows) {
 
 export async function downloadLocalJdk({
   jdkDir = DEFAULT_JDK_DIR,
+  version = DEFAULT_MAJOR,
   force = false,
   onProgress = () => {},
 } = {}) {
-  const existing = inspectLocalJdk(jdkDir);
+  const major = normalizeMajor(version);
+  const existing = inspectLocalJdk(jdkDir, { version: major });
   if (existing.available && !force) {
     onProgress('ready', 1, `Local OpenJDK ${existing.version} already installed`);
     return { ...existing, downloaded: false };
   }
 
   const target = resolvePlatformTarget();
-  onProgress('metadata', 0.05, `Querying Adoptium Temurin OpenJDK 21 for ${target.os}/${target.arch}…`);
-  const release = await fetchReleaseMetadata(target);
+  onProgress('metadata', 0.05, `Querying Adoptium Temurin OpenJDK ${major} for ${target.os}/${target.arch}…`);
+  const release = await fetchReleaseMetadata({ ...target, major });
 
-  mkdirSync(jdkDir, { recursive: true });
-  const stageDir = join(jdkDir, `.stage-${process.pid}-${Date.now()}`);
+  // Install into per-version subdirectory <jdkDir>/jdk-<major>/ without disturbing other versions.
+  const targetDir = versionDirFor(jdkDir, major);
+  mkdirSync(targetDir, { recursive: true });
+  const stageDir = join(targetDir, `.stage-${process.pid}-${Date.now()}`);
   mkdirSync(stageDir, { recursive: true });
-  const archiveName = release.name || (target.isWindows ? 'temurin-21.zip' : 'temurin-21.tar.gz');
+  const archiveName = release.name || (target.isWindows ? `temurin-${major}.zip` : `temurin-${major}.tar.gz`);
   const archivePath = join(stageDir, archiveName);
 
   try {
     onProgress('downloading', 0.1, `Downloading ${archiveName} (${release.releaseName})…`);
-    const { sha256 } = await downloadAndHash(release.link, archivePath, release.size, onProgress);
+    const { sha256 } = await downloadAndHash(release.link, archivePath, release.size, major, onProgress);
 
-    onProgress('verifying', 0.78, 'Verifying SHA-256 checksum…');
+    onProgress('verifying', 0.78, `Verifying SHA-256 checksum for OpenJDK ${major}…`);
     if (sha256 !== release.checksum) {
       throw new Error(`SHA-256 mismatch for ${archiveName}: expected ${release.checksum}, got ${sha256}`);
     }
@@ -296,46 +410,40 @@ export async function downloadLocalJdk({
     const extractDir = join(stageDir, 'extracted');
     extractArchive(archivePath, extractDir, target.isWindows);
 
-    // Clear previous JDK contents in jdkDir (except active staging dir)
-    for (const ent of readdirSync(jdkDir)) {
-      const full = join(jdkDir, ent);
+    // Clear previous contents only inside targetDir (leaving sibling jdk-<other>/ and legacy root intact)
+    for (const ent of readdirSync(targetDir)) {
+      const full = join(targetDir, ent);
       if (full === stageDir) continue;
       rmSync(full, { recursive: true, force: true });
     }
 
-    // Move extracted entries into jdkDir
     const extractedEntries = readdirSync(extractDir);
     if (extractedEntries.length === 0) {
       throw new Error('Extracted OpenJDK archive was empty');
     }
     for (const ent of extractedEntries) {
-      const src = join(extractDir, ent);
-      const dst = join(jdkDir, ent);
-      // Use fs.renameSync via dynamic import? No, import renameSync? Let's use exec-free renameSync.
-      // Wait: stageDir is inside jdkDir (same filesystem), so renameSync is atomic!
-      const { renameSync } = await import('node:fs');
-      renameSync(src, dst);
+      renameSync(join(extractDir, ent), join(targetDir, ent));
     }
 
-    onProgress('verifying-bins', 0.94, 'Verifying bin/java and bin/javac…');
-    const javaHome = locateJdkHomeInDir(jdkDir, target.isWindows);
+    onProgress('verifying-bins', 0.94, `Verifying OpenJDK ${major} bin/java and bin/javac…`);
+    const javaHome = locateSingleJdkHome(targetDir, target.isWindows);
     if (!javaHome) {
       throw new Error('Extracted archive did not contain bin/java and bin/javac');
     }
-    const relHome = relative(jdkDir, javaHome) || '.';
+    const relHome = relative(targetDir, javaHome) || '.';
     const javaBin = join(javaHome, 'bin', exeName('java', target.isWindows));
     const javacBin = join(javaHome, 'bin', exeName('javac', target.isWindows));
     const probe = probeJavaBinary(javaBin, javacBin);
     if (!probe) {
       throw new Error(`Downloaded JDK binaries failed verification (${javaBin})`);
     }
-    if (probe.major < 21) {
-      throw new Error(`Expected OpenJDK 21+, got ${probe.version}`);
+    if (probe.major !== major) {
+      throw new Error(`Expected OpenJDK ${major}, got ${probe.version} (major ${probe.major})`);
     }
 
     // Store ONLY relative path & metadata (no absolute home-dir paths)
     writeFileSync(
-      join(jdkDir, META_FILENAME),
+      join(targetDir, META_FILENAME),
       JSON.stringify({
         vendor: 'Adoptium Temurin',
         releaseName: release.releaseName,
@@ -350,6 +458,7 @@ export async function downloadLocalJdk({
       'utf8'
     );
 
+    const installedVersions = listLocalJdks(jdkDir);
     onProgress('ready', 1, `Installed OpenJDK ${probe.version}`);
     return {
       available: true,
@@ -360,8 +469,12 @@ export async function downloadLocalJdk({
       javaHome,
       javaBin,
       javacBin,
+      layout: 'versioned',
       platform: process.platform,
       arch: process.arch,
+      defaultMajor: DEFAULT_MAJOR,
+      supportedMajors: [...SUPPORTED_MAJORS],
+      installedVersions,
     };
   } finally {
     rmSync(stageDir, { recursive: true, force: true });
@@ -369,16 +482,27 @@ export async function downloadLocalJdk({
 }
 
 function parseArgs(argv) {
-  const opts = { check: false, json: false, progressJson: false, force: false, dir: DEFAULT_JDK_DIR };
+  const opts = {
+    check: false,
+    list: false,
+    json: false,
+    progressJson: false,
+    force: false,
+    version: null,
+    dir: DEFAULT_JDK_DIR,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--check') opts.check = true;
+    else if (a === '--list') opts.list = true;
     else if (a === '--json') opts.json = true;
     else if (a === '--progress-json') opts.progressJson = true;
     else if (a === '--force') opts.force = true;
+    else if ((a === '--version' || a === '-v') && argv[i + 1]) opts.version = argv[++i];
+    else if (a.startsWith('--version=')) opts.version = a.slice('--version='.length);
     else if (a === '--dir' && argv[i + 1]) opts.dir = resolve(argv[++i]);
     else if (a === '--help' || a === '-h') {
-      console.log(`Usage: node scripts/download-jdk.mjs [--check] [--json] [--progress-json] [--force] [--dir <path>]`);
+      console.log(`Usage: node scripts/download-jdk.mjs [--version <${SUPPORTED_MAJORS.join('|')}>] [--list] [--check] [--json] [--progress-json] [--force] [--dir <path>]`);
       process.exit(0);
     }
   }
@@ -388,32 +512,71 @@ function parseArgs(argv) {
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const opts = parseArgs(process.argv.slice(2));
-  if (opts.check) {
-    const info = inspectLocalJdk(opts.dir);
+
+  if (opts.list) {
+    const installedVersions = listLocalJdks(opts.dir);
+    const payload = {
+      defaultMajor: DEFAULT_MAJOR,
+      supportedMajors: [...SUPPORTED_MAJORS],
+      installedVersions,
+    };
     if (opts.json) {
-      console.log(JSON.stringify(info, null, 2));
-    } else if (info.available) {
-      console.log(`Local OpenJDK ${info.version} ready (${info.javaBin})`);
+      console.log(JSON.stringify(payload, null, 2));
+    } else if (installedVersions.length === 0) {
+      console.log(`No local OpenJDK installations found. Supported LTS versions: ${SUPPORTED_MAJORS.join(', ')}.`);
     } else {
-      console.error('Local OpenJDK 21 is not installed.');
+      for (const j of installedVersions) {
+        console.log(`OpenJDK ${j.major} (${j.version}) [${j.layout}] ${j.javaBin}`);
+      }
     }
-    process.exit(info.available ? 0 : 1);
+    process.exit(0);
+  }
+
+  if (opts.check) {
+    try {
+      const requestedVersion = opts.version !== null ? normalizeMajor(opts.version) : null;
+      const info = inspectLocalJdk(opts.dir, { version: requestedVersion });
+      if (opts.json) {
+        console.log(JSON.stringify(info, null, 2));
+      } else if (info.available) {
+        console.log(`Local OpenJDK ${info.version} ready (${info.javaBin})`);
+      } else {
+        const label = requestedVersion ? `OpenJDK ${requestedVersion}` : 'OpenJDK';
+        console.error(`Local ${label} is not installed.`);
+      }
+      process.exit(info.available ? 0 : 1);
+    } catch (err) {
+      if (opts.json) {
+        console.log(JSON.stringify({ available: false, error: err.message, supportedMajors: [...SUPPORTED_MAJORS] }, null, 2));
+      } else {
+        console.error(`Error: ${err.message}`);
+      }
+      process.exit(1);
+    }
   }
 
   try {
+    const targetVersion = normalizeMajor(opts.version, DEFAULT_MAJOR);
     const result = await downloadLocalJdk({
       jdkDir: opts.dir,
+      version: targetVersion,
       force: opts.force,
       onProgress(phase, progress, detail) {
         if (opts.progressJson) {
-          console.log(JSON.stringify({ t: 'progress', phase, progress: Number(progress.toFixed(3)), detail }));
+          console.log(JSON.stringify({
+            t: 'progress',
+            version: targetVersion,
+            phase,
+            progress: Number(progress.toFixed(3)),
+            detail,
+          }));
         } else if (!opts.json) {
           process.stderr.write(`[download-jdk] ${Math.round(progress * 100)}% ${detail}\n`);
         }
       },
     });
     if (opts.progressJson) {
-      console.log(JSON.stringify({ t: 'done', result }));
+      console.log(JSON.stringify({ t: 'done', version: targetVersion, result }));
     } else if (opts.json) {
       console.log(JSON.stringify(result, null, 2));
     } else {
@@ -423,7 +586,7 @@ if (isMain) {
     if (opts.progressJson) {
       console.log(JSON.stringify({ t: 'error', message: err.message }));
     } else if (opts.json) {
-      console.log(JSON.stringify({ available: false, error: err.message }));
+      console.log(JSON.stringify({ available: false, error: err.message, supportedMajors: [...SUPPORTED_MAJORS] }));
     } else {
       console.error(`Error: ${err.message}`);
     }
