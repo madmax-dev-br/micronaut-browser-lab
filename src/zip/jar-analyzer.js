@@ -364,8 +364,10 @@ export function analyzeJarForRuntime(bytesOrJar, fileName = undefined) {
   }
   const multiReleaseVersions = [...mrSet].sort((a, b) => a - b);
 
-  // META-INF/services/* descriptors and provider counts
-  const serviceFiles = [...jar.serviceEntries.keys()].sort();
+  // META-INF/services/* descriptors (normalized without META-INF/services/ prefix) and provider counts
+  const serviceFiles = [...new Set(
+    [...jar.serviceEntries.keys()].map((s) => String(s).replace(/^META-INF\/services\//, ''))
+  )].sort();
   let serviceProvidersCount = 0;
   for (const svc of serviceFiles) {
     const providers = jar.readServiceProviders(svc);
@@ -377,7 +379,7 @@ export function analyzeJarForRuntime(bytesOrJar, fileName = undefined) {
   const hasServiceLoader = appUsesServiceLoader || serviceFiles.length > 0;
   const detectedApis = [...detectedMap.keys()].sort();
 
-  const isFatJar = hasMicronautRuntime || totalClasses > 100;
+  const isFatJar = hasMicronautRuntime || hasNetty || (totalClasses - appClassesCount) >= 50;
   const requiredJavaMajor = maxClassMajor !== null ? classMajorToJavaRelease(maxClassMajor) : null;
   const javaRelease = requiredJavaMajor;
   const recommendedJavaMajor = recommendJavaMajor(maxClassMajor);

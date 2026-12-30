@@ -725,3 +725,145 @@ test('Real javac-compiled bytecode executes ServiceLoader (stream, Provider::get
     rmSync(work, { recursive: true, force: true });
   }
 });
+
+test('java.util.Objects is registered properly (and bogus java.lang.Objects is absent) with standard static methods', async () => {
+  const vm = new Jvm({ tolerantMode: 'off' });
+  registerStdlib(vm);
+
+  // Bogus java.lang.Objects must NOT exist
+  assert.equal(vm.hasClass('java/lang/Objects'), false);
+  assert.equal(vm.hasClass('java/util/Objects'), true);
+  await assert.rejects(
+    () => vm.invoke('java/lang/Objects', 'isNull', '(Ljava/lang/Object;)Z', null, [null], true),
+    (err) => err instanceof UnsatisfiedApiError
+  );
+
+  const s1 = vm.newString('hello');
+  const s2 = vm.newObject('java/lang/String', 'hello'); // distinct ref with equal content
+  const s3 = vm.newString('world');
+
+  // isNull / nonNull
+  assert.equal(await vm.invoke('java/util/Objects', 'isNull', '(Ljava/lang/Object;)Z', null, [null], true), 1);
+  assert.equal(await vm.invoke('java/util/Objects', 'isNull', '(Ljava/lang/Object;)Z', null, [s1], true), 0);
+  assert.equal(await vm.invoke('java/util/Objects', 'nonNull', '(Ljava/lang/Object;)Z', null, [null], true), 0);
+  assert.equal(await vm.invoke('java/util/Objects', 'nonNull', '(Ljava/lang/Object;)Z', null, [s1], true), 1);
+
+  // requireNonNull overloads
+  assert.equal(await vm.invoke('java/util/Objects', 'requireNonNull', '(Ljava/lang/Object;)Ljava/lang/Object;', null, [s1], true), s1);
+  await assert.rejects(
+    () => vm.invoke('java/util/Objects', 'requireNonNull', '(Ljava/lang/Object;)Ljava/lang/Object;', null, [null], true),
+    (err) => err instanceof JavaThrown && err.javaObject.className === 'java/lang/NullPointerException'
+  );
+  assert.equal(await vm.invoke('java/util/Objects', 'requireNonNull', '(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;', null, [s1, vm.newString('unused')], true), s1);
+  await assert.rejects(
+    () => vm.invoke('java/util/Objects', 'requireNonNull', '(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;', null, [null, vm.newString('param x missing')], true),
+    (err) => err instanceof JavaThrown
+      && err.javaObject.className === 'java/lang/NullPointerException'
+      && vm.readString(err.javaObject.fields.detailMessage) === 'param x missing'
+  );
+
+  let supplierCalls = 0;
+  const msgSupplier = vm.newObject('java/util/function/Supplier', {
+    kind: 'lambda',
+    samName: 'get',
+    samDesc: '()Ljava/lang/Object;',
+    jsFn: (v) => { supplierCalls++; return v.newString('lazy npe msg'); },
+  });
+  assert.equal(
+    await vm.invoke('java/util/Objects', 'requireNonNull', '(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;', null, [s1, msgSupplier], true),
+    s1
+  );
+  assert.equal(supplierCalls, 0, 'Supplier must not be invoked when object is non-null');
+  await assert.rejects(
+    () => vm.invoke('java/util/Objects', 'requireNonNull', '(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;', null, [null, msgSupplier], true),
+    (err) => err instanceof JavaThrown
+      && err.javaObject.className === 'java/lang/NullPointerException'
+      && vm.readString(err.javaObject.fields.detailMessage) === 'lazy npe msg'
+  );
+  assert.equal(supplierCalls, 1);
+
+  // requireNonNullElse & requireNonNullElseGet
+  assert.equal(await vm.invoke('java/util/Objects', 'requireNonNullElse', '(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;', null, [s1, s3], true), s1);
+  assert.equal(await vm.invoke('java/util/Objects', 'requireNonNullElse', '(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;', null, [null, s3], true), s3);
+  await assert.rejects(
+    () => vm.invoke('java/util/Objects', 'requireNonNullElse', '(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;', null, [null, null], true),
+    (err) => err instanceof JavaThrown && err.javaObject.className === 'java/lang/NullPointerException'
+  );
+  const valSupplier = vm.newObject('java/util/function/Supplier', {
+    kind: 'lambda',
+    samName: 'get',
+    samDesc: '()Ljava/lang/Object;',
+    jsFn: () => s3,
+  });
+  assert.equal(await vm.invoke('java/util/Objects', 'requireNonNullElseGet', '(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;', null, [null, valSupplier], true), s3);
+
+  // equals & deepEquals
+  assert.equal(await vm.invoke('java/util/Objects', 'equals', '(Ljava/lang/Object;Ljava/lang/Object;)Z', null, [null, null], true), 1);
+  assert.equal(await vm.invoke('java/util/Objects', 'equals', '(Ljava/lang/Object;Ljava/lang/Object;)Z', null, [s1, null], true), 0);
+  assert.equal(await vm.invoke('java/util/Objects', 'equals', '(Ljava/lang/Object;Ljava/lang/Object;)Z', null, [s1, s2], true), 1);
+  assert.equal(await vm.invoke('java/util/Objects', 'equals', '(Ljava/lang/Object;Ljava/lang/Object;)Z', null, [s1, s3], true), 0);
+
+  const intArr1 = vm.newArray('I', 3);
+  intArr1.data.set([1, 2, 3]);
+  const intArr2 = vm.newArray('I', 3);
+  intArr2.data.set([1, 2, 3]);
+  const intArr3 = vm.newArray('I', 3);
+  intArr3.data.set([1, 2, 4]);
+  const longArr = vm.newArray('J', 3);
+  longArr.data.set([1n, 2n, 3n]);
+  assert.equal(await vm.invoke('java/util/Objects', 'equals', '(Ljava/lang/Object;Ljava/lang/Object;)Z', null, [intArr1, intArr2], true), 0);
+  assert.equal(await vm.invoke('java/util/Objects', 'deepEquals', '(Ljava/lang/Object;Ljava/lang/Object;)Z', null, [intArr1, intArr2], true), 1);
+  assert.equal(await vm.invoke('java/util/Objects', 'deepEquals', '(Ljava/lang/Object;Ljava/lang/Object;)Z', null, [intArr1, intArr3], true), 0);
+  assert.equal(await vm.invoke('java/util/Objects', 'deepEquals', '(Ljava/lang/Object;Ljava/lang/Object;)Z', null, [intArr1, longArr], true), 0);
+
+  const nested1 = vm.newArray('Ljava/lang/Object;', 2);
+  nested1.data[0] = s1;
+  nested1.data[1] = intArr1;
+  const nested2 = vm.newArray('Ljava/lang/Object;', 2);
+  nested2.data[0] = s2;
+  nested2.data[1] = intArr2;
+  assert.equal(await vm.invoke('java/util/Objects', 'deepEquals', '(Ljava/lang/Object;Ljava/lang/Object;)Z', null, [nested1, nested2], true), 1);
+
+  const dblArr1 = vm.newArray('D', 2);
+  dblArr1.data.set([NaN, 1.5]);
+  const dblArr2 = vm.newArray('D', 2);
+  dblArr2.data.set([NaN, 1.5]);
+  assert.equal(await vm.invoke('java/util/Objects', 'deepEquals', '(Ljava/lang/Object;Ljava/lang/Object;)Z', null, [dblArr1, dblArr2], true), 1);
+
+  // hashCode & hash
+  assert.equal(await vm.invoke('java/util/Objects', 'hashCode', '(Ljava/lang/Object;)I', null, [null], true), 0);
+  const s1Hash = await vm.invoke('java/util/Objects', 'hashCode', '(Ljava/lang/Object;)I', null, [s1], true);
+  assert.equal(s1Hash, await vm.invoke('java/lang/String', 'hashCode', '()I', s1, [], false));
+  const hashArr = vm.newArray('Ljava/lang/Object;', 3);
+  hashArr.data[0] = s1;
+  hashArr.data[1] = null;
+  hashArr.data[2] = vm.boxPrimitive('I', 42);
+  const expectedHash = (Math.imul(31, Math.imul(31, (31 + s1Hash) | 0)) + 42) | 0;
+  assert.equal(await vm.invoke('java/util/Objects', 'hash', '([Ljava/lang/Object;)I', null, [hashArr], true), expectedHash);
+  assert.equal(await vm.invoke('java/util/Objects', 'hash', '([Ljava/lang/Object;)I', null, [null], true), 0);
+
+  // toString overloads
+  assert.equal(vm.readString(await vm.invoke('java/util/Objects', 'toString', '(Ljava/lang/Object;)Ljava/lang/String;', null, [null], true)), 'null');
+  assert.equal(vm.readString(await vm.invoke('java/util/Objects', 'toString', '(Ljava/lang/Object;)Ljava/lang/String;', null, [s1], true)), 'hello');
+  assert.equal(vm.readString(await vm.invoke('java/util/Objects', 'toString', '(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;', null, [null, vm.newString('fallback')], true)), 'fallback');
+  assert.equal(vm.readString(await vm.invoke('java/util/Objects', 'toString', '(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;', null, [s1, vm.newString('fallback')], true)), 'hello');
+
+  // compare
+  const natComp = await vm.invoke('java/util/Comparator', 'naturalOrder', '()Ljava/util/Comparator;', null, [], true);
+  assert.equal(await vm.invoke('java/util/Objects', 'compare', '(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/Comparator;)I', null, [s1, s1, null], true), 0);
+  assert.ok((await vm.invoke('java/util/Objects', 'compare', '(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/Comparator;)I', null, [s1, s3, natComp], true)) < 0);
+  assert.ok((await vm.invoke('java/util/Objects', 'compare', '(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/Comparator;)I', null, [s3, s1, natComp], true)) > 0);
+  await assert.rejects(
+    () => vm.invoke('java/util/Objects', 'compare', '(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/Comparator;)I', null, [s1, s3, null], true),
+    (err) => err instanceof JavaThrown && err.javaObject.className === 'java/lang/NullPointerException'
+  );
+
+  // checkIndex / checkFromToIndex / checkFromIndexSize
+  assert.equal(await vm.invoke('java/util/Objects', 'checkIndex', '(II)I', null, [2, 5], true), 2);
+  await assert.rejects(
+    () => vm.invoke('java/util/Objects', 'checkIndex', '(II)I', null, [5, 5], true),
+    (err) => err instanceof JavaThrown && err.javaObject.className === 'java/lang/IndexOutOfBoundsException'
+  );
+  assert.equal(await vm.invoke('java/util/Objects', 'checkFromToIndex', '(III)I', null, [1, 4, 5], true), 1);
+  assert.equal(await vm.invoke('java/util/Objects', 'checkFromIndexSize', '(III)I', null, [1, 3, 5], true), 1);
+});
