@@ -23,6 +23,32 @@ async function jvmEquals(vm, a, b) {
   return a === b;
 }
 
+async function jvmDeepEquals(vm, a, b) {
+  if (a === b) return true;
+  if (a === null || a === undefined || b === null || b === undefined) return false;
+  if (a.kind === 'array' && b.kind === 'array') {
+    const aIsRef = a.elementType.length > 1;
+    const bIsRef = b.elementType.length > 1;
+    if (aIsRef && bIsRef) {
+      if (a.data.length !== b.data.length) return false;
+      for (let i = 0; i < a.data.length; i++) {
+        if (!(await jvmDeepEquals(vm, a.data[i], b.data[i]))) return false;
+      }
+      return true;
+    }
+    if (!aIsRef && !bIsRef && a.elementType === b.elementType) {
+      if (a.data.length !== b.data.length) return false;
+      const isFloat = a.elementType === 'F' || a.elementType === 'D';
+      for (let i = 0; i < a.data.length; i++) {
+        if (isFloat ? !Object.is(a.data[i], b.data[i]) : a.data[i] !== b.data[i]) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+  return await jvmEquals(vm, a, b);
+}
+
 async function jvmCompare(vm, a, b, comparator) {
   if (comparator) {
     return await vm.invoke(comparator.className, 'compare', '(Ljava/lang/Object;Ljava/lang/Object;)I', comparator, [a, b], false);
@@ -72,6 +98,88 @@ function makeMap(vm, entries = new Map(), className = 'java/util/LinkedHashMap')
 }
 
 export function registerUtilClasses(vm) {
+  // java.util.Objects
+  vm.defineHostClass({
+    name: 'java/util/Objects',
+    methods: {
+      'requireNonNull(Ljava/lang/Object;)Ljava/lang/Object;': (vm, _s, [o]) => {
+        if (o === null || o === undefined) throw vm.createJavaThrown('java/lang/NullPointerException', 'Required non-null object');
+        return o;
+      },
+      'requireNonNull(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;': (vm, _s, [o, msg]) => {
+        if (o === null || o === undefined) throw vm.createJavaThrown('java/lang/NullPointerException', vm.readString(msg) || '');
+        return o;
+      },
+      'requireNonNull(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;': async (vm, _s, [o, sup]) => {
+        if (o !== null && o !== undefined) return o;
+        let msg = '';
+        if (sup !== null && sup !== undefined) {
+          const supplied = await vm.invoke(sup.className, 'get', '()Ljava/lang/Object;', sup, [], false);
+          msg = supplied === null || supplied === undefined ? '' : (vm.readString(supplied) ?? await vm.toJavaString(supplied));
+        }
+        throw vm.createJavaThrown('java/lang/NullPointerException', msg);
+      },
+      'requireNonNullElse(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;': (vm, _s, [o, def]) => {
+        if (o !== null && o !== undefined) return o;
+        if (def === null || def === undefined) throw vm.createJavaThrown('java/lang/NullPointerException', 'defaultObj');
+        return def;
+      },
+      'requireNonNullElseGet(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;': async (vm, _s, [o, sup]) => {
+        if (o !== null && o !== undefined) return o;
+        if (sup === null || sup === undefined) throw vm.createJavaThrown('java/lang/NullPointerException', 'supplier');
+        const val = await vm.invoke(sup.className, 'get', '()Ljava/lang/Object;', sup, [], false);
+        if (val === null || val === undefined) throw vm.createJavaThrown('java/lang/NullPointerException', 'supplier.get()');
+        return val;
+      },
+      'isNull(Ljava/lang/Object;)Z': (vm, _s, [o]) => (o === null || o === undefined ? 1 : 0),
+      'nonNull(Ljava/lang/Object;)Z': (vm, _s, [o]) => (o !== null && o !== undefined ? 1 : 0),
+      'equals(Ljava/lang/Object;Ljava/lang/Object;)Z': async (vm, _s, [a, b]) => ((await jvmEquals(vm, a, b)) ? 1 : 0),
+      'deepEquals(Ljava/lang/Object;Ljava/lang/Object;)Z': async (vm, _s, [a, b]) => ((await jvmDeepEquals(vm, a, b)) ? 1 : 0),
+      'hashCode(Ljava/lang/Object;)I': async (vm, _s, [o]) => {
+        if (o === null || o === undefined) return 0;
+        return (await vm.invoke(o.className, 'hashCode', '()I', o, [], false)) | 0;
+      },
+      'hash([Ljava/lang/Object;)I': async (vm, _s, [arr]) => {
+        if (!arr) return 0;
+        let h = 1;
+        for (const el of arr.data) {
+          const eh = (el === null || el === undefined) ? 0 : await vm.invoke(el.className, 'hashCode', '()I', el, [], false);
+          h = (Math.imul(31, h) + (eh | 0)) | 0;
+        }
+        return h;
+      },
+      'toString(Ljava/lang/Object;)Ljava/lang/String;': async (vm, _s, [o]) => vm.newString(await vm.toJavaString(o)),
+      'toString(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;': async (vm, _s, [o, def]) => (
+        o === null || o === undefined ? def : vm.newString(await vm.toJavaString(o))
+      ),
+      'compare(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/Comparator;)I': async (vm, _s, [a, b, comp]) => {
+        if (a === b) return 0;
+        if (comp === null || comp === undefined) throw vm.createJavaThrown('java/lang/NullPointerException', 'Comparator cannot be null');
+        return (await vm.invoke(comp.className, 'compare', '(Ljava/lang/Object;Ljava/lang/Object;)I', comp, [a, b], false)) | 0;
+      },
+      'checkIndex(II)I': (vm, _s, [index, length]) => {
+        const i = toInt32(index);
+        const l = toInt32(length);
+        if (i < 0 || i >= l) throw vm.createJavaThrown('java/lang/IndexOutOfBoundsException', `Index ${i} out of bounds for length ${l}`);
+        return i;
+      },
+      'checkFromToIndex(III)I': (vm, _s, [fromIndex, toIndex, length]) => {
+        const f = toInt32(fromIndex);
+        const t = toInt32(toIndex);
+        const l = toInt32(length);
+        if (f < 0 || f > t || t > l) throw vm.createJavaThrown('java/lang/IndexOutOfBoundsException', `Range [${f}, ${t}) out of bounds for length ${l}`);
+        return f;
+      },
+      'checkFromIndexSize(III)I': (vm, _s, [fromIndex, size, length]) => {
+        const f = toInt32(fromIndex);
+        const s = toInt32(size);
+        const l = toInt32(length);
+        if ((l | f | s) < 0 || s > l - f) throw vm.createJavaThrown('java/lang/IndexOutOfBoundsException', `Range [${f}, ${f} + ${s}) out of bounds for length ${l}`);
+        return f;
+      },
+    },
+  });
+
   // Functional interfaces
   const fnIfaces = [
     'java/util/function/Function',

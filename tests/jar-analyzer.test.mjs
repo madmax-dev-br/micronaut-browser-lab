@@ -377,3 +377,68 @@ test('worker.js exposes jarAnalysis from loadJarForInspection, loadAndRun, analy
   assert.equal(booted.jarAnalysis.isFatJar, false);
   assert.equal(session.getState().jarAnalysis.recommendedEngine, 'browser-js');
 });
+
+test('isFatJar does not mislabel large thin app JARs (>100 app classes, 0 library classes) and normalizes serviceFiles without META-INF/services/ prefix', () => {
+  // 1. Thin app JAR with 150 app classes, 0 library classes, no Main-Class -> isFatJar must be false
+  const largeThinEntries = {
+    'META-INF/MANIFEST.MF': 'Manifest-Version: 1.0\n\n',
+  };
+  for (let i = 0; i < 150; i++) {
+    const clsName = `lab/synth/AppClass${i}`;
+    largeThinEntries[`${clsName}.class`] = buildSyntheticClass(clsName, { majorVersion: 65 });
+  }
+  const largeThin = analyzeJarForRuntime(buildSyntheticJar(largeThinEntries), 'large-thin-app.jar');
+  assert.equal(largeThin.totalClasses, 150);
+  assert.equal(largeThin.appClassesCount, 150);
+  assert.equal(largeThin.hasMicronautRuntime, false);
+  assert.equal(largeThin.hasNetty, false);
+  assert.equal(largeThin.isFatJar, false);
+  assert.equal(largeThin.recommendedEngine, 'browser-js');
+  assert.match(largeThin.summary, /^Thin JAR /);
+
+  // 2. Same >100 app classes WITH Main-Class and 49 library classes (< 50) -> still thin
+  const borderlineEntries = {
+    ...largeThinEntries,
+    'META-INF/MANIFEST.MF': 'Manifest-Version: 1.0\nMain-Class: lab.synth.AppClass0\n\n',
+  };
+  for (let i = 0; i < 49; i++) {
+    const libName = `com/fasterxml/LibClass${i}`;
+    borderlineEntries[`${libName}.class`] = buildSyntheticClass(libName, { majorVersion: 65 });
+  }
+  const borderline = analyzeJarForRuntime(buildSyntheticJar(borderlineEntries), 'borderline-thin.jar');
+  assert.equal(borderline.totalClasses, 199);
+  assert.equal(borderline.appClassesCount, 150);
+  assert.equal(borderline.isFatJar, false);
+  assert.equal(borderline.recommendedEngine, 'browser-js');
+
+  // 3. 50 library classes (>= 50) -> classified as fat JAR
+  const fiftyLibsEntries = {
+    ...borderlineEntries,
+    'com/fasterxml/LibClass49.class': buildSyntheticClass('com/fasterxml/LibClass49', { majorVersion: 65 }),
+  };
+  const fiftyLibs = analyzeJarForRuntime(buildSyntheticJar(fiftyLibsEntries), 'shaded-libs.jar');
+  assert.equal(fiftyLibs.totalClasses - fiftyLibs.appClassesCount, 50);
+  assert.equal(fiftyLibs.isFatJar, true);
+
+  // 4. Netty embedded (even without io.micronaut.* and < 50 classes) -> classified as fat JAR
+  const nettyJar = buildSyntheticJar({
+    'META-INF/MANIFEST.MF': 'Manifest-Version: 1.0\nMain-Class: lab.synth.NettyApp\n\n',
+    'io/netty/bootstrap/ServerBootstrap.class': buildSyntheticClass('io/netty/bootstrap/ServerBootstrap', { majorVersion: 65 }),
+    'lab/synth/NettyApp.class': buildSyntheticClass('lab/synth/NettyApp', { majorVersion: 65 }),
+    'META-INF/services/lab.synth.AlphaSpi': 'lab.synth.AlphaImpl\n',
+    'META-INF/services/lab.synth.BetaSpi': 'lab.synth.BetaImpl\n',
+  });
+  const nettyAnalysis = analyzeJarForRuntime(nettyJar, 'netty-fat.jar');
+  assert.equal(nettyAnalysis.hasNetty, true);
+  assert.equal(nettyAnalysis.hasMicronautRuntime, false);
+  assert.equal(nettyAnalysis.isFatJar, true);
+  assert.equal(nettyAnalysis.recommendedEngine, 'local-java');
+  // serviceFiles must be sorted FQNs without the META-INF/services/ prefix
+  assert.deepEqual(nettyAnalysis.serviceFiles, ['lab.synth.AlphaSpi', 'lab.synth.BetaSpi']);
+  assert.ok(nettyAnalysis.serviceFiles.every((s) => !s.startsWith('META-INF/services/')));
+
+  // Also verify real fat shadow JAR serviceFiles never include META-INF/services/ prefix
+  const realFat = analyzeJarForRuntime(readFileSync(tasksFatJar), 'micronaut-tasks-demo-all.jar');
+  assert.ok(realFat.serviceFiles.length > 0);
+  assert.ok(realFat.serviceFiles.every((s) => !s.startsWith('META-INF/services/')));
+});

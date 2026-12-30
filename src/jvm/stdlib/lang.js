@@ -744,44 +744,6 @@ export function registerLangClasses(vm) {
   vm.defineHostClass({ name: 'java/lang/Math', staticFields: { PI: Math.PI, E: Math.E }, methods: mathMethods });
   vm.defineHostClass({ name: 'java/lang/StrictMath', staticFields: { PI: Math.PI, E: Math.E }, methods: mathMethods });
 
-  // java.lang.Objects
-  vm.defineHostClass({
-    name: 'java/lang/Objects',
-    methods: {
-      'requireNonNull(Ljava/lang/Object;)Ljava/lang/Object;': (vm, _s, [o]) => {
-        if (o === null) throw vm.createJavaThrown('java/lang/NullPointerException', 'Required non-null object');
-        return o;
-      },
-      'requireNonNull(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;': (vm, _s, [o, msg]) => {
-        if (o === null) throw vm.createJavaThrown('java/lang/NullPointerException', vm.readString(msg) || '');
-        return o;
-      },
-      'requireNonNullElse(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;': (vm, _s, [o, def]) => (o !== null ? o : def),
-      'isNull(Ljava/lang/Object;)Z': (vm, _s, [o]) => (o === null ? 1 : 0),
-      'nonNull(Ljava/lang/Object;)Z': (vm, _s, [o]) => (o !== null ? 1 : 0),
-      'equals(Ljava/lang/Object;Ljava/lang/Object;)Z': async (vm, _s, [a, b]) => {
-        if (a === b) return 1;
-        if (a === null || b === null) return 0;
-        return await vm.invoke(a.className, 'equals', '(Ljava/lang/Object;)Z', a, [b], false);
-      },
-      'hashCode(Ljava/lang/Object;)I': async (vm, _s, [o]) => {
-        if (o === null) return 0;
-        return await vm.invoke(o.className, 'hashCode', '()I', o, [], false);
-      },
-      'hash([Ljava/lang/Object;)I': async (vm, _s, [arr]) => {
-        if (!arr) return 0;
-        let h = 1;
-        for (const el of arr.data) {
-          const eh = el === null ? 0 : await vm.invoke(el.className, 'hashCode', '()I', el, [], false);
-          h = (Math.imul(31, h) + eh) | 0;
-        }
-        return h;
-      },
-      'toString(Ljava/lang/Object;)Ljava/lang/String;': async (vm, _s, [o]) => vm.newString(await vm.toJavaString(o)),
-      'toString(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;': async (vm, _s, [o, def]) => (o === null ? def : vm.newString(await vm.toJavaString(o))),
-    },
-  });
-
   // java.lang.System
   const sysOut = vm.newObject('java/io/PrintStream', { level: 'I', logger: 'System.out', buf: '' });
   const sysErr = vm.newObject('java/io/PrintStream', { level: 'E', logger: 'System.err', buf: '' });

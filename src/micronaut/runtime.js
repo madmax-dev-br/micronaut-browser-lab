@@ -633,10 +633,465 @@ export class MicronautRuntime {
       methods: {
         'getActiveNames()Ljava/util/Set;': (vm) => vm.newObject('java/util/LinkedHashSet', { items: rt.profiles.map((p) => vm.newString(p)) }),
         'getProperty(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/Optional;': async (vm, _s, [k, clsObj]) => {
-          const val = rt.properties.get(vm.readString(k));
-          if (val === undefined) return await vm.invoke('java/util/Optional', 'empty', '()Ljava/util/Optional;', null, [], true);
+          const rawVal = rt.properties.get(vm.readString(k));
+          if (rawVal === undefined) return await vm.invoke('java/util/Optional', 'empty', '()Ljava/util/Optional;', null, [], true);
+          const val = rt._resolvePlaceholdersDeep(rawVal);
           const converted = await jsJsonToJvm(vm, val, `L${clsObj.nativeData};`, null);
           return await vm.invoke('java/util/Optional', 'ofNullable', '(Ljava/lang/Object;)Ljava/util/Optional;', null, [converted], true);
+        },
+      },
+    });
+
+    // io.micronaut.core.type.Argument
+    const PRIM_SIMPLE_NAMES = {
+      Z: 'boolean', B: 'byte', C: 'char', S: 'short',
+      I: 'int', J: 'long', F: 'float', D: 'double', V: 'void',
+    };
+    const simpleNameOfInternal = (internalName) => {
+      if (!internalName) return 'Object';
+      if (PRIM_SIMPLE_NAMES[internalName]) return PRIM_SIMPLE_NAMES[internalName];
+      if (internalName.startsWith('[')) {
+        const elem = internalName.slice(1);
+        const elemName = elem.startsWith('L') && elem.endsWith(';')
+          ? simpleNameOfInternal(elem.slice(1, -1))
+          : simpleNameOfInternal(elem);
+        return `${elemName}[]`;
+      }
+      const last = internalName.split('/').pop();
+      return last.includes('$') ? last.split('$').pop() : last;
+    };
+    const defaultArgumentName = (clsObj) => {
+      const simple = simpleNameOfInternal(clsObj?.nativeData || 'java/lang/Object').replace(/\[\]/g, '');
+      return simple.length > 0 ? simple[0].toLowerCase() + simple.slice(1) : 'object';
+    };
+    const formatArgumentType = (argObj) => {
+      const d = argObj.nativeData;
+      const base = simpleNameOfInternal(d.type?.nativeData || 'java/lang/Object');
+      if (!d.typeParameters.length) return base;
+      return `${base}<${d.typeParameters.map((tp) => formatArgumentType(tp)).join(', ')}>`;
+    };
+    const argumentEqualsType = (a, b) => {
+      if (!a || !b || a.className !== 'io/micronaut/core/type/Argument' || b.className !== 'io/micronaut/core/type/Argument') return false;
+      const da = a.nativeData;
+      const db = b.nativeData;
+      if ((da.type?.nativeData || null) !== (db.type?.nativeData || null)) return false;
+      if (da.typeParameters.length !== db.typeParameters.length) return false;
+      for (let i = 0; i < da.typeParameters.length; i++) {
+        if (!argumentEqualsType(da.typeParameters[i], db.typeParameters[i])) return false;
+      }
+      return true;
+    };
+    const makeArgument = (typeCls, name = null, typeParams = [], { isTypeVariable = false, annotationMetadata = null } = {}) => {
+      if (!typeCls) throw vm.createJavaThrown('java/lang/NullPointerException', 'Type cannot be null');
+      const resolvedName = (name !== null && name !== undefined)
+        ? (typeof name === 'string' ? name : vm.readString(name))
+        : defaultArgumentName(typeCls);
+      const params = Array.isArray(typeParams) ? typeParams.filter(Boolean) : [];
+      return vm.newObject('io/micronaut/core/type/Argument', {
+        type: typeCls,
+        name: resolvedName,
+        typeParameters: params,
+        isTypeVariable,
+        annotationMetadata,
+      });
+    };
+    const wrapArgArray = (arrObj) => (arrObj?.data ? arrObj.data.filter(Boolean) : []);
+    const wrapClassArrayAsArgs = (arrObj) => (arrObj?.data ? arrObj.data.filter(Boolean).map((c) => makeArgument(c)) : []);
+    const ZERO_ARGUMENTS = vm.newArray('Lio/micronaut/core/type/Argument;', 0);
+    const toArgumentArrayObj = (params) => {
+      if (!params.length) return ZERO_ARGUMENTS;
+      const arr = vm.newArray('Lio/micronaut/core/type/Argument;', params.length);
+      for (let i = 0; i < params.length; i++) arr.data[i] = params[i];
+      return arr;
+    };
+
+    const argClassMeta = vm.defineHostClass({
+      name: 'io/micronaut/core/type/Argument',
+      accessFlags: ACC.PUBLIC | ACC.INTERFACE | ACC.ABSTRACT,
+      methods: {
+        'of(Ljava/lang/Class;)Lio/micronaut/core/type/Argument;': (vm, _s, [cls]) => makeArgument(cls),
+        'of(Ljava/lang/Class;Ljava/lang/String;)Lio/micronaut/core/type/Argument;': (vm, _s, [cls, name]) => makeArgument(cls, name),
+        'of(Ljava/lang/Class;[Lio/micronaut/core/type/Argument;)Lio/micronaut/core/type/Argument;': (vm, _s, [cls, tps]) => makeArgument(cls, null, wrapArgArray(tps)),
+        'of(Ljava/lang/Class;Ljava/lang/String;[Lio/micronaut/core/type/Argument;)Lio/micronaut/core/type/Argument;': (vm, _s, [cls, name, tps]) => makeArgument(cls, name, wrapArgArray(tps)),
+        'of(Ljava/lang/Class;[Ljava/lang/Class;)Lio/micronaut/core/type/Argument;': (vm, _s, [cls, tpClasses]) => makeArgument(cls, null, wrapClassArrayAsArgs(tpClasses)),
+        'of(Ljava/lang/Class;Lio/micronaut/core/annotation/AnnotationMetadata;[Lio/micronaut/core/type/Argument;)Lio/micronaut/core/type/Argument;': (vm, _s, [cls, meta, tps]) => makeArgument(cls, null, wrapArgArray(tps), { annotationMetadata: meta }),
+        'of(Ljava/lang/Class;Ljava/lang/String;Lio/micronaut/core/annotation/AnnotationMetadata;[Lio/micronaut/core/type/Argument;)Lio/micronaut/core/type/Argument;': (vm, _s, [cls, name, meta, tps]) => makeArgument(cls, name, wrapArgArray(tps), { annotationMetadata: meta }),
+        'of(Ljava/lang/Class;Lio/micronaut/core/annotation/AnnotationMetadata;[Ljava/lang/Class;)Lio/micronaut/core/type/Argument;': (vm, _s, [cls, meta, tpClasses]) => makeArgument(cls, null, wrapClassArrayAsArgs(tpClasses), { annotationMetadata: meta }),
+        'ofInstance(Ljava/lang/Object;)Lio/micronaut/core/type/Argument;': (vm, _s, [inst]) => {
+          if (inst === null || inst === undefined) throw vm.createJavaThrown('java/lang/NullPointerException', 'Instance cannot be null');
+          return makeArgument(vm.getClassObject(inst.className));
+        },
+        'ofTypeVariable(Ljava/lang/Class;Ljava/lang/String;)Lio/micronaut/core/type/Argument;': (vm, _s, [cls, name]) => makeArgument(cls, name, [], { isTypeVariable: true }),
+        'ofTypeVariable(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;)Lio/micronaut/core/type/Argument;': (vm, _s, [cls, name]) => makeArgument(cls, name, [], { isTypeVariable: true }),
+        'ofTypeVariable(Ljava/lang/Class;Ljava/lang/String;Lio/micronaut/core/annotation/AnnotationMetadata;[Lio/micronaut/core/type/Argument;)Lio/micronaut/core/type/Argument;': (vm, _s, [cls, name, meta, tps]) => makeArgument(cls, name, wrapArgArray(tps), { isTypeVariable: true, annotationMetadata: meta }),
+        'ofTypeVariable(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;Lio/micronaut/core/annotation/AnnotationMetadata;[Lio/micronaut/core/type/Argument;)Lio/micronaut/core/type/Argument;': (vm, _s, [cls, name, _varName, meta, tps]) => makeArgument(cls, name, wrapArgArray(tps), { isTypeVariable: true, annotationMetadata: meta }),
+        'listOf(Ljava/lang/Class;)Lio/micronaut/core/type/Argument;': (vm, _s, [elemCls]) => makeArgument(vm.getClassObject('java/util/List'), null, [makeArgument(elemCls)]),
+        'listOf(Lio/micronaut/core/type/Argument;)Lio/micronaut/core/type/Argument;': (vm, _s, [elemArg]) => makeArgument(vm.getClassObject('java/util/List'), null, [elemArg]),
+        'setOf(Ljava/lang/Class;)Lio/micronaut/core/type/Argument;': (vm, _s, [elemCls]) => makeArgument(vm.getClassObject('java/util/Set'), null, [makeArgument(elemCls)]),
+        'setOf(Lio/micronaut/core/type/Argument;)Lio/micronaut/core/type/Argument;': (vm, _s, [elemArg]) => makeArgument(vm.getClassObject('java/util/Set'), null, [elemArg]),
+        'mapOf(Ljava/lang/Class;Ljava/lang/Class;)Lio/micronaut/core/type/Argument;': (vm, _s, [kCls, vCls]) => makeArgument(vm.getClassObject('java/util/Map'), null, [makeArgument(kCls), makeArgument(vCls)]),
+        'mapOf(Lio/micronaut/core/type/Argument;Lio/micronaut/core/type/Argument;)Lio/micronaut/core/type/Argument;': (vm, _s, [kArg, vArg]) => makeArgument(vm.getClassObject('java/util/Map'), null, [kArg, vArg]),
+        'optionalOf(Ljava/lang/Class;)Lio/micronaut/core/type/Argument;': (vm, _s, [elemCls]) => makeArgument(vm.getClassObject('java/util/Optional'), null, [makeArgument(elemCls)]),
+        'optionalOf(Lio/micronaut/core/type/Argument;)Lio/micronaut/core/type/Argument;': (vm, _s, [elemArg]) => makeArgument(vm.getClassObject('java/util/Optional'), null, [elemArg]),
+        'toClassArray([Lio/micronaut/core/type/Argument;)[Ljava/lang/Class;': (vm, _s, [argsArr]) => {
+          const items = wrapArgArray(argsArr);
+          const out = vm.newArray('Ljava/lang/Class;', items.length);
+          for (let i = 0; i < items.length; i++) out.data[i] = items[i].nativeData.type;
+          return out;
+        },
+        'toString([Lio/micronaut/core/type/Argument;)Ljava/lang/String;': (vm, _s, [argsArr]) => {
+          const items = wrapArgArray(argsArr);
+          return vm.newString(items.map((a) => `${formatArgumentType(a)} ${a.nativeData.name}`).join(', '));
+        },
+        'getType()Ljava/lang/Class;': (vm, self) => self.nativeData.type,
+        'getName()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData.name),
+        'getTypeName()Ljava/lang/String;': (vm, self) => vm.newString((self.nativeData.type?.nativeData || 'java/lang/Object').replace(/\//g, '.')),
+        'getSimpleName()Ljava/lang/String;': (vm, self) => vm.newString(simpleNameOfInternal(self.nativeData.type?.nativeData || 'java/lang/Object')),
+        'getTypeParameters()[Lio/micronaut/core/type/Argument;': (vm, self) => toArgumentArrayObj(self.nativeData.typeParameters),
+        'getFirstTypeVariable()Ljava/util/Optional;': async (vm, self) => {
+          const first = self.nativeData.typeParameters[0] ?? null;
+          return await vm.invoke('java/util/Optional', 'ofNullable', '(Ljava/lang/Object;)Ljava/util/Optional;', null, [first], true);
+        },
+        'hasTypeVariables()Z': (vm, self) => (self.nativeData.typeParameters.length > 0 ? 1 : 0),
+        'isTypeVariable()Z': (vm, self) => (self.nativeData.isTypeVariable ? 1 : 0),
+        'isPrimitive()Z': (vm, self) => (self.nativeData.type?.nativeData?.length === 1 ? 1 : 0),
+        'isArray()Z': (vm, self) => (self.nativeData.type?.nativeData?.startsWith('[') ? 1 : 0),
+        'isVoid()Z': (vm, self) => (self.nativeData.type?.nativeData === 'V' || self.nativeData.type?.nativeData === 'java/lang/Void' ? 1 : 0),
+        'isOptional()Z': (vm, self) => (self.nativeData.type?.nativeData === 'java/util/Optional' ? 1 : 0),
+        'isInstance(Ljava/lang/Object;)Z': (vm, self, [o]) => (vm.isInstanceOf(o, self.nativeData.type.nativeData) ? 1 : 0),
+        'isAssignableFrom(Ljava/lang/Class;)Z': (vm, self, [cls]) => (cls && vm.isAssignableFrom(cls.nativeData, self.nativeData.type.nativeData) ? 1 : 0),
+        'isAssignableFrom(Lio/micronaut/core/type/Argument;)Z': (vm, self, [other]) => (other?.nativeData?.type && vm.isAssignableFrom(other.nativeData.type.nativeData, self.nativeData.type.nativeData) ? 1 : 0),
+        'withName(Ljava/lang/String;)Lio/micronaut/core/type/Argument;': (vm, self, [newName]) => makeArgument(
+          self.nativeData.type,
+          newName,
+          self.nativeData.typeParameters,
+          { isTypeVariable: self.nativeData.isTypeVariable, annotationMetadata: self.nativeData.annotationMetadata }
+        ),
+        'withAnnotationMetadata(Lio/micronaut/core/annotation/AnnotationMetadata;)Lio/micronaut/core/type/Argument;': (vm, self, [meta]) => makeArgument(
+          self.nativeData.type,
+          self.nativeData.name,
+          self.nativeData.typeParameters,
+          { isTypeVariable: self.nativeData.isTypeVariable, annotationMetadata: meta }
+        ),
+        'asArgument()Lio/micronaut/core/type/Argument;': (vm, self) => self,
+        'equalsType(Lio/micronaut/core/type/Argument;)Z': (vm, self, [other]) => (argumentEqualsType(self, other) ? 1 : 0),
+        'equals(Ljava/lang/Object;)Z': (vm, self, [other]) => (
+          argumentEqualsType(self, other) && self.nativeData.name === other.nativeData.name ? 1 : 0
+        ),
+        'typeHashCode()I': (vm, self) => {
+          const s = formatArgumentType(self);
+          let h = 0;
+          for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+          return h;
+        },
+        'hashCode()I': (vm, self) => {
+          const s = `${formatArgumentType(self)}:${self.nativeData.name}`;
+          let h = 0;
+          for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+          return h;
+        },
+        'toString()Ljava/lang/String;': (vm, self) => vm.newString(`${formatArgumentType(self)} ${self.nativeData.name}`),
+      },
+    });
+    const ARG_STRING = makeArgument(vm.getClassObject('java/lang/String'));
+    Object.assign(argClassMeta.staticFields, {
+      ZERO_ARGUMENTS,
+      STRING: ARG_STRING,
+      INT: makeArgument(vm.getClassObject('I')),
+      LONG: makeArgument(vm.getClassObject('J')),
+      FLOAT: makeArgument(vm.getClassObject('F')),
+      DOUBLE: makeArgument(vm.getClassObject('D')),
+      VOID: makeArgument(vm.getClassObject('V')),
+      BYTE: makeArgument(vm.getClassObject('B')),
+      BOOLEAN: makeArgument(vm.getClassObject('Z')),
+      CHAR: makeArgument(vm.getClassObject('C')),
+      SHORT: makeArgument(vm.getClassObject('S')),
+      OBJECT_ARGUMENT: makeArgument(vm.getClassObject('java/lang/Object')),
+      VOID_OBJECT: makeArgument(vm.getClassObject('java/lang/Void')),
+      LIST_OF_STRING: makeArgument(vm.getClassObject('java/util/List'), null, [ARG_STRING]),
+    });
+
+    // jakarta.validation.* (Path, ConstraintViolation, ValidationException, ConstraintViolationException, Validator)
+    const CONSTRAINT_ANNOTATIONS = new Set([
+      'jakarta/validation/constraints/NotNull',
+      'javax/validation/constraints/NotNull',
+      'jakarta/validation/constraints/NotBlank',
+      'javax/validation/constraints/NotBlank',
+      'jakarta/validation/constraints/NotEmpty',
+      'javax/validation/constraints/NotEmpty',
+    ]);
+
+    const collectPropertyConstraints = (internalName) => {
+      const props = new Map();
+      const ensureProp = (name) => {
+        let entry = props.get(name);
+        if (!entry) {
+          entry = { annotations: new Map(), getter: null };
+          props.set(name, entry);
+        }
+        return entry;
+      };
+      const addAnns = (propName, anns, getter = null) => {
+        if (!anns || !anns.length) return;
+        for (const ann of anns) {
+          if (!CONSTRAINT_ANNOTATIONS.has(ann.type)) continue;
+          const entry = ensureProp(propName);
+          if (!entry.annotations.has(ann.type)) entry.annotations.set(ann.type, ann);
+          if (getter && !entry.getter) entry.getter = getter;
+        }
+      };
+
+      const seen = new Set();
+      let curName = internalName;
+      while (curName && curName !== 'java/lang/Object' && !seen.has(curName)) {
+        seen.add(curName);
+        const cls = vm.loadClassSync(curName);
+        if (!cls) break;
+        const cf = cls.classFile;
+        if (cf) {
+          const recordCompNames = new Set();
+          if (Array.isArray(cf.recordComponents)) {
+            for (const rc of cf.recordComponents) {
+              recordCompNames.add(rc.name);
+              addAnns(rc.name, rc.annotations);
+            }
+          }
+          for (const f of cf.fields || []) {
+            if (f.accessFlags & ACC.STATIC) continue;
+            addAnns(f.name, f.annotations);
+          }
+          for (const m of cf.methods || []) {
+            if (m.accessFlags & ACC.STATIC) continue;
+            if (!m.descriptor.startsWith('()') || m.descriptor.endsWith(')V')) continue;
+            let propName = null;
+            if (recordCompNames.has(m.name)) {
+              propName = m.name;
+            } else if (m.name.startsWith('get') && m.name.length > 3) {
+              propName = m.name[3].toLowerCase() + m.name.slice(4);
+            } else if (m.name.startsWith('is') && m.name.length > 2 && m.descriptor === '()Z') {
+              propName = m.name[2].toLowerCase() + m.name.slice(3);
+            }
+            if (propName) {
+              addAnns(propName, m.annotations, m);
+              const existing = props.get(propName);
+              if (existing && !existing.getter) existing.getter = m;
+            }
+          }
+        }
+        curName = cls.superClass;
+      }
+      return props;
+    };
+
+    const checkConstraint = async (ann, val, ctx) => {
+      let violated = false;
+      let defaultMsg = '';
+      let defaultTemplate = '';
+
+      if (ann.type.endsWith('/NotNull')) {
+        violated = val === null || val === undefined;
+        defaultMsg = 'must not be null';
+        defaultTemplate = '{jakarta.validation.constraints.NotNull.message}';
+      } else if (ann.type.endsWith('/NotBlank')) {
+        if (val === null || val === undefined) {
+          violated = true;
+        } else if (val.kind === 'object' && val.className === 'java/lang/String') {
+          violated = val.nativeData.trim().length === 0;
+        } else {
+          violated = (await vm.toJavaString(val)).trim().length === 0;
+        }
+        defaultMsg = 'must not be blank';
+        defaultTemplate = '{jakarta.validation.constraints.NotBlank.message}';
+      } else if (ann.type.endsWith('/NotEmpty')) {
+        if (val === null || val === undefined) {
+          violated = true;
+        } else if (val.kind === 'object' && val.className === 'java/lang/String') {
+          violated = val.nativeData.length === 0;
+        } else if (val.kind === 'array') {
+          violated = val.data.length === 0;
+        } else if (Array.isArray(val.nativeData?.items)) {
+          violated = val.nativeData.items.length === 0;
+        } else if (val.nativeData?.entries instanceof Map) {
+          violated = val.nativeData.entries.size === 0;
+        }
+        defaultMsg = 'must not be empty';
+        defaultTemplate = '{jakarta.validation.constraints.NotEmpty.message}';
+      }
+
+      if (!violated) return null;
+      const customMsg = typeof ann.values?.message === 'string' && ann.values.message ? ann.values.message : null;
+      return vm.newObject('jakarta/validation/ConstraintViolation', {
+        message: customMsg || defaultMsg,
+        messageTemplate: customMsg || defaultTemplate,
+        rootBean: ctx.rootBean,
+        rootBeanClassName: ctx.rootBeanClassName,
+        leafBean: ctx.leafBean,
+        propertyName: ctx.propertyName,
+        invalidValue: val ?? null,
+      });
+    };
+
+    const readBeanProperty = async (obj, propName, getter) => {
+      if (obj.fields && Object.prototype.hasOwnProperty.call(obj.fields, propName)) {
+        return obj.fields[propName];
+      }
+      if (getter) {
+        return await vm.invoke(obj.className, getter.name, getter.descriptor, obj, [], false);
+      }
+      return undefined;
+    };
+
+    vm.defineHostClass({
+      name: 'jakarta/validation/Path$Node',
+      accessFlags: ACC.PUBLIC | ACC.INTERFACE | ACC.ABSTRACT,
+      methods: {
+        'getName()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData.name),
+        'toString()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData.name),
+      },
+    });
+
+    vm.defineHostClass({
+      name: 'jakarta/validation/Path',
+      accessFlags: ACC.PUBLIC | ACC.INTERFACE | ACC.ABSTRACT,
+      interfaces: ['java/lang/Iterable'],
+      methods: {
+        'iterator()Ljava/util/Iterator;': (vm, self) => {
+          const p = self.nativeData.path || '';
+          const nodes = p ? p.split('.').map((seg) => vm.newObject('jakarta/validation/Path$Node', { name: seg })) : [];
+          return vm.newObject('java/util/Iterator', { items: nodes, index: 0 });
+        },
+        'toString()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData.path || ''),
+        'equals(Ljava/lang/Object;)Z': (vm, self, [o]) => (
+          o && o.className === 'jakarta/validation/Path' && o.nativeData?.path === self.nativeData?.path ? 1 : 0
+        ),
+        'hashCode()I': (vm, self) => {
+          const s = self.nativeData.path || '';
+          let h = 0;
+          for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+          return h;
+        },
+      },
+    });
+
+    vm.defineHostClass({
+      name: 'jakarta/validation/ConstraintViolation',
+      accessFlags: ACC.PUBLIC | ACC.INTERFACE | ACC.ABSTRACT,
+      methods: {
+        'getMessage()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData.message),
+        'getMessageTemplate()Ljava/lang/String;': (vm, self) => vm.newString(self.nativeData.messageTemplate),
+        'getRootBean()Ljava/lang/Object;': (vm, self) => self.nativeData.rootBean,
+        'getRootBeanClass()Ljava/lang/Class;': (vm, self) => vm.getClassObject(self.nativeData.rootBeanClassName),
+        'getLeafBean()Ljava/lang/Object;': (vm, self) => self.nativeData.leafBean,
+        'getPropertyPath()Ljakarta/validation/Path;': (vm, self) => vm.newObject('jakarta/validation/Path', { path: self.nativeData.propertyName }),
+        'getInvalidValue()Ljava/lang/Object;': (vm, self) => self.nativeData.invalidValue,
+        'toString()Ljava/lang/String;': (vm, self) => vm.newString(
+          `ConstraintViolation{propertyPath='${self.nativeData.propertyName}', message='${self.nativeData.message}', rootBeanClass=${self.nativeData.rootBeanClassName.replace(/\//g, '.')}}`
+        ),
+      },
+    });
+
+    vm.defineHostClass({
+      name: 'jakarta/validation/ValidationException',
+      superClass: 'java/lang/RuntimeException',
+    });
+
+    vm.defineHostClass({
+      name: 'jakarta/validation/ConstraintViolationException',
+      superClass: 'jakarta/validation/ValidationException',
+      methods: {
+        '<init>(Ljava/util/Set;)V': (vm, self, [violations]) => {
+          const items = violations?.nativeData?.items || [];
+          const msg = items.length
+            ? items.map((v) => `${v.nativeData.propertyName}: ${v.nativeData.message}`).join(', ')
+            : 'Constraint violation';
+          self.nativeData = { message: msg, violations, stack: vm.captureStack() };
+          self.fields.detailMessage = vm.newString(msg);
+        },
+        '<init>(Ljava/lang/String;Ljava/util/Set;)V': (vm, self, [msgObj, violations]) => {
+          const msg = vm.readString(msgObj) || '';
+          self.nativeData = { message: msg, violations, stack: vm.captureStack() };
+          self.fields.detailMessage = msg ? vm.newString(msg) : null;
+        },
+        'getConstraintViolations()Ljava/util/Set;': (vm, self) => (
+          self.nativeData?.violations || vm.newObject('java/util/LinkedHashSet', { items: [] })
+        ),
+      },
+    });
+
+    vm.defineHostClass({
+      name: 'jakarta/validation/Validator',
+      accessFlags: ACC.PUBLIC | ACC.INTERFACE | ACC.ABSTRACT,
+      methods: {
+        'validate(Ljava/lang/Object;[Ljava/lang/Class;)Ljava/util/Set;': async (vm, _s, [obj]) => {
+          if (obj === null || obj === undefined) {
+            throw vm.createJavaThrown('java/lang/IllegalArgumentException', 'Validated object must not be null');
+          }
+          const violations = [];
+          const props = collectPropertyConstraints(obj.className);
+          for (const [propName, info] of props) {
+            const val = await readBeanProperty(obj, propName, info.getter);
+            for (const ann of info.annotations.values()) {
+              const v = await checkConstraint(ann, val, {
+                rootBean: obj,
+                rootBeanClassName: obj.className,
+                leafBean: obj,
+                propertyName: propName,
+              });
+              if (v) violations.push(v);
+            }
+          }
+          return vm.newObject('java/util/LinkedHashSet', { items: violations });
+        },
+        'validateProperty(Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Class;)Ljava/util/Set;': async (vm, _s, [obj, propNameObj]) => {
+          if (obj === null || obj === undefined) {
+            throw vm.createJavaThrown('java/lang/IllegalArgumentException', 'Validated object must not be null');
+          }
+          const propName = vm.readString(propNameObj);
+          if (!propName) {
+            throw vm.createJavaThrown('java/lang/IllegalArgumentException', 'Property name must not be null or empty');
+          }
+          const violations = [];
+          const info = collectPropertyConstraints(obj.className).get(propName);
+          if (info) {
+            const val = await readBeanProperty(obj, propName, info.getter);
+            for (const ann of info.annotations.values()) {
+              const v = await checkConstraint(ann, val, {
+                rootBean: obj,
+                rootBeanClassName: obj.className,
+                leafBean: obj,
+                propertyName: propName,
+              });
+              if (v) violations.push(v);
+            }
+          }
+          return vm.newObject('java/util/LinkedHashSet', { items: violations });
+        },
+        'validateValue(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Object;[Ljava/lang/Class;)Ljava/util/Set;': async (vm, _s, [beanType, propNameObj, value]) => {
+          if (beanType === null || beanType === undefined) {
+            throw vm.createJavaThrown('java/lang/IllegalArgumentException', 'Bean type must not be null');
+          }
+          const propName = vm.readString(propNameObj);
+          if (!propName) {
+            throw vm.createJavaThrown('java/lang/IllegalArgumentException', 'Property name must not be null or empty');
+          }
+          const violations = [];
+          const info = collectPropertyConstraints(beanType.nativeData).get(propName);
+          if (info) {
+            for (const ann of info.annotations.values()) {
+              const v = await checkConstraint(ann, value, {
+                rootBean: null,
+                rootBeanClassName: beanType.nativeData,
+                leafBean: null,
+                propertyName: propName,
+              });
+              if (v) violations.push(v);
+            }
+          }
+          return vm.newObject('java/util/LinkedHashSet', { items: violations });
+        },
+        'unwrap(Ljava/lang/Class;)Ljava/lang/Object;': (vm, self, [cls]) => {
+          if (cls && vm.isAssignableFrom(self.className, cls.nativeData)) return self;
+          throw vm.createJavaThrown('jakarta/validation/ValidationException', `Cannot unwrap Validator to ${cls?.nativeData?.replace(/\//g, '.') || 'null'}`);
         },
       },
     });
@@ -644,16 +1099,27 @@ export class MicronautRuntime {
     const ctxObj = vm.newObject('io/micronaut/context/ApplicationContext', { rt });
     const envObj = vm.newObject('io/micronaut/context/env/Environment', { rt });
     const serverObj = vm.newObject('io/micronaut/runtime/server/EmbeddedServer', { rt });
+    const validatorObj = vm.newObject('jakarta/validation/Validator', { rt });
     this.ctxObj = ctxObj;
     this.envObj = envObj;
     this.serverObj = serverObj;
+    this.validatorObj = validatorObj;
+
+    const isBuiltInBean = (name) => (
+      name === 'io/micronaut/context/ApplicationContext'
+      || name === 'io/micronaut/context/env/Environment'
+      || name === 'io/micronaut/runtime/server/EmbeddedServer'
+      || name === 'jakarta/validation/Validator'
+      || name === 'com/fasterxml/jackson/databind/ObjectMapper'
+      || name === 'io/micronaut/json/JsonMapper'
+    );
 
     vm.defineHostClass({
       name: 'io/micronaut/context/ApplicationContext',
       accessFlags: ACC.PUBLIC | ACC.INTERFACE | ACC.ABSTRACT,
       methods: {
         'getBean(Ljava/lang/Class;)Ljava/lang/Object;': async (vm, _s, [clsObj]) => rt.getBean(clsObj.nativeData),
-        'containsBean(Ljava/lang/Class;)Z': (vm, _s, [clsObj]) => (rt.beans.has(clsObj.nativeData) ? 1 : 0),
+        'containsBean(Ljava/lang/Class;)Z': (vm, _s, [clsObj]) => (rt.beans.has(clsObj.nativeData) || isBuiltInBean(clsObj.nativeData) ? 1 : 0),
         'getEnvironment()Lio/micronaut/context/env/Environment;': () => envObj,
         'isRunning()Z': () => (rt.started ? 1 : 0),
         'close()V': () => { rt.started = false; },
@@ -731,31 +1197,62 @@ export class MicronautRuntime {
     });
   }
 
-  _loadConfigurations() {
+  _resolvePlaceholdersDeep(value) {
+    if (typeof value !== 'string') return value;
+    let cur = value;
+    for (let i = 0; i < 5 && cur.includes('${'); i++) {
+      const next = this.properties.resolvePlaceholders(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+    return cur;
+  }
+
+  _resolvePortValue(rawValue, fallback = 8080) {
+    if (rawValue === undefined || rawValue === null) return fallback;
+    const resolved = this._resolvePlaceholdersDeep(rawValue);
+    const text = String(resolved).trim();
+    if (!/^\d+$/.test(text)) return fallback;
+    const parsed = parseInt(text, 10);
+    return Number.isFinite(parsed) && parsed > 0 && parsed < 65536 ? parsed : fallback;
+  }
+
+  _loadConfigurations(argsArr = null) {
     const jar = this.vm.jar;
-    if (!jar) return;
-    const loadFile = (name) => {
-      const txt = jar.readText(name);
-      if (!txt) return;
-      if (name.endsWith('.properties')) this.properties.putAll(parseProperties(txt));
-      else this.properties.putAll(parseYamlFlat(txt));
-      this.vm.trace(`Loaded configuration resource: ${name}`);
-    };
-    loadFile('application.properties');
-    loadFile('application.yaml');
-    loadFile('application.yml');
-    for (const prof of this.profiles) {
-      loadFile(`application-${prof}.properties`);
-      loadFile(`application-${prof}.yaml`);
-      loadFile(`application-${prof}.yml`);
+    if (jar) {
+      const loadFile = (name) => {
+        const txt = jar.readText(name);
+        if (!txt) return;
+        if (name.endsWith('.properties')) this.properties.putAll(parseProperties(txt));
+        else this.properties.putAll(parseYamlFlat(txt));
+        this.vm.trace(`Loaded configuration resource: ${name}`);
+      };
+      loadFile('application.properties');
+      loadFile('application.yaml');
+      loadFile('application.yml');
+      for (const prof of this.profiles) {
+        loadFile(`application-${prof}.properties`);
+        loadFile(`application-${prof}.yaml`);
+        loadFile(`application-${prof}.yml`);
+      }
     }
     if (this.options.properties) {
       this.properties.putAll(this.options.properties);
     }
-    this.appName = String(this.properties.get('micronaut.application.name', jar.fileName.replace(/\.jar$/i, '')));
+    // Parse -Dkey=value and --key=value CLI args before resolving appName / port placeholders
+    if (argsArr?.data) {
+      for (const a of argsArr.data) {
+        const s = this.vm.readString(a) || '';
+        const m = /^-D([^=]+)=(.*)$/.exec(s) || /^--([^=]+)=(.*)$/.exec(s);
+        if (m) this.properties.putAll({ [m[1]]: m[2] });
+      }
+    }
+    const defaultAppName = jar ? jar.fileName.replace(/\.jar$/i, '') : 'micronaut-app';
+    const rawAppName = this.properties.get('micronaut.application.name', defaultAppName);
+    const resolvedAppName = this._resolvePlaceholdersDeep(rawAppName);
+    this.appName = String(resolvedAppName || defaultAppName);
     const configuredPort = this.options.portOverride ?? this.properties.get('micronaut.server.port', 8080);
-    const parsedPort = parseInt(String(configuredPort), 10);
-    this.port = Number.isFinite(parsedPort) && parsedPort > 0 && parsedPort < 65536 ? parsedPort : 8080;
+    this.port = this._resolvePortValue(configuredPort, 8080);
   }
 
   _discoverAppBeanClasses() {
@@ -801,16 +1298,7 @@ export class MicronautRuntime {
     if (this.started) return;
     this.startedAt = Date.now();
     this.mainClass = mainClassName;
-    this._loadConfigurations();
-
-    // Parse --key=value CLI args if passed
-    if (argsArr?.data) {
-      for (const a of argsArr.data) {
-        const s = this.vm.readString(a) || '';
-        const m = /^-D([^=]+)=(.*)$/.exec(s) || /^--([^=]+)=(.*)$/.exec(s);
-        if (m) this.properties.putAll({ [m[1]]: m[2] });
-      }
-    }
+    this._loadConfigurations(argsArr);
 
     this.vm.trace(`Micronaut boot: app="${this.appName}", port=${this.port}, profiles=[${this.profiles.join(', ')}]`);
 
@@ -851,6 +1339,7 @@ export class MicronautRuntime {
     if (internalName === 'io/micronaut/context/ApplicationContext') return this.ctxObj;
     if (internalName === 'io/micronaut/context/env/Environment') return this.envObj;
     if (internalName === 'io/micronaut/runtime/server/EmbeddedServer') return this.serverObj;
+    if (internalName === 'jakarta/validation/Validator') return this.validatorObj;
     if (internalName === 'com/fasterxml/jackson/databind/ObjectMapper') return this.vm.newObject('com/fasterxml/jackson/databind/ObjectMapper');
     if (internalName === 'io/micronaut/json/JsonMapper') return this.vm.newObject('io/micronaut/json/JsonMapper');
 
