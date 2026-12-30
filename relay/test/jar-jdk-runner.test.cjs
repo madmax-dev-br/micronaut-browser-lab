@@ -11,7 +11,13 @@ const zlib = require('node:zlib');
 
 const { createRelay } = require('../src/relay.cjs');
 const { createJdkManager, listLocalJdks, SUPPORTED_MAJORS, DEFAULT_MAJOR } = require('../src/jdk-manager.cjs');
-const { inspectJarBuffer, classMajorToJavaRelease, recommendJavaMajor } = require('../src/java-runner.cjs');
+const {
+  createJavaRunner,
+  inspectJarBuffer,
+  classMajorToJavaRelease,
+  recommendJavaMajor,
+  parseLogLine,
+} = require('../src/java-runner.cjs');
 const { wsFrame, wsDecoder } = require('../src/service-bridge.cjs');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -271,7 +277,7 @@ test('inspectJarBuffer classifies thin JAR, fat Java 17/21/25 JARs, multi-releas
   assert.deepEqual(fat17.multiReleaseVersions, [25]);
   assert.equal(fat17.hasServiceLoader, true);
   assert.equal(fat17.usesServiceLoaderBytecode, true);
-  assert.deepEqual(fat17.serviceFiles, ['META-INF/services/dev.synthetic.Spi']);
+  assert.deepEqual(fat17.serviceFiles, ['dev.synthetic.Spi']);
   assert.equal(fat17.serviceProvidersCount, 2);
   assert.ok(fat17.detectedApis.includes('java.util.ServiceLoader'));
   assert.equal(fat17.recommendedEngine, 'local-java');
@@ -290,6 +296,285 @@ test('inspectJarBuffer classifies thin JAR, fat Java 17/21/25 JARs, multi-releas
   assert.equal(fat25.hasServiceLoader, true);
   assert.equal(fat25.recommendedEngine, 'local-java');
   assert.ok(fat25.reasons.some((r) => r.includes('Java 25')));
+});
+
+// Build a synthetic classfile with CONSTANT_Class, CONSTANT_NameAndType, and CONSTANT_String entries
+// (mirroring real javac classfiles where string literals must not trigger API detection)
+function buildStructuredClassBytes(majorVersion, { classes = [], descriptors = [], strings = [] } = {}) {
+  const utf8Map = new Map();
+  const cpEntries = [];
+  const addUtf8 = (s) => {
+    if (utf8Map.has(s)) return utf8Map.get(s);
+    const raw = Buffer.from(s, 'utf8');
+    const ent = Buffer.alloc(3 + raw.length);
+    ent.writeUInt8(1, 0); // CONSTANT_Utf8
+    ent.writeUInt16BE(raw.length, 1);
+    raw.copy(ent, 3);
+    cpEntries.push(ent);
+    const idx = cpEntries.length;
+    utf8Map.set(s, idx);
+    return idx;
+  };
+  for (const cls of classes) {
+    const nameIdx = addUtf8(cls);
+    const ent = Buffer.alloc(3);
+    ent.writeUInt8(7, 0); // CONSTANT_Class
+    ent.writeUInt16BE(nameIdx, 1);
+    cpEntries.push(ent);
+  }
+  for (const desc of descriptors) {
+    const nameIdx = addUtf8('syntheticMethod');
+    const descIdx = addUtf8(desc);
+    const ent = Buffer.alloc(5);
+    ent.writeUInt8(12, 0); // CONSTANT_NameAndType
+    ent.writeUInt16BE(nameIdx, 1);
+    ent.writeUInt16BE(descIdx, 3);
+    cpEntries.push(ent);
+  }
+  for (const str of strings) {
+    const strIdx = addUtf8(str);
+    const ent = Buffer.alloc(3);
+    ent.writeUInt8(8, 0); // CONSTANT_String
+    ent.writeUInt16BE(strIdx, 1);
+    cpEntries.push(ent);
+  }
+  const head = Buffer.alloc(10);
+  head.writeUInt32BE(0xcafebabe, 0);
+  head.writeUInt16BE(0, 4);
+  head.writeUInt16BE(majorVersion, 6);
+  head.writeUInt16BE(cpEntries.length + 1, 8);
+  return Buffer.concat([head, ...cpEntries]);
+}
+
+test('Analyzer parity: normalized serviceFiles, expanded detectedApis, and thin >100-class isFatJar classification', () => {
+  // 1. >100-class thin app JAR with 0 library classes and no Main-Class must NOT be mislabeled as fat
+  const thinManyEntries = {
+    'META-INF/MANIFEST.MF': 'Manifest-Version: 1.0\r\n',
+  };
+  for (let i = 0; i < 140; i++) {
+    thinManyEntries[`dev/synthetic/model/Entity${i}.class`] = buildClassBytes(65, [`dev/synthetic/model/Entity${i}`]);
+  }
+  const thinMany = inspectJarBuffer(buildZipBuffer(thinManyEntries), 'thin-many-classes.jar');
+  assert.equal(thinMany.totalClasses, 140);
+  assert.equal(thinMany.appClassesCount, 140);
+  assert.equal(thinMany.isFatJar, false);
+  assert.equal(thinMany.hasMainClass, false);
+  assert.equal(thinMany.recommendedEngine, 'browser-js');
+  assert.match(thinMany.summary, /^Thin JAR /);
+
+  // 2. Non-Micronaut JAR with >= 50 library classes OR io/netty/ is classified as fat
+  const libFatEntries = {
+    'META-INF/MANIFEST.MF': 'Manifest-Version: 1.0\r\nMain-Class: dev.synthetic.Main\r\n',
+    'dev/synthetic/Main.class': buildClassBytes(65, ['dev/synthetic/Main']),
+  };
+  for (let i = 0; i < 50; i++) {
+    libFatEntries[`com/fasterxml/jackson/Lib${i}.class`] = buildClassBytes(61, [`com/fasterxml/jackson/Lib${i}`]);
+  }
+  const libFat = inspectJarBuffer(buildZipBuffer(libFatEntries), 'lib-fat.jar');
+  assert.equal(libFat.totalClasses, 51);
+  assert.equal(libFat.appClassesCount, 1);
+  assert.equal(libFat.isFatJar, true);
+
+  const nettyFat = inspectJarBuffer(buildZipBuffer({
+    'META-INF/MANIFEST.MF': 'Manifest-Version: 1.0\r\nMain-Class: dev.synthetic.NettyMain\r\n',
+    'dev/synthetic/NettyMain.class': buildClassBytes(65, ['dev/synthetic/NettyMain']),
+    'io/netty/channel/Channel.class': buildClassBytes(61, ['io/netty/channel/Channel']),
+  }), 'netty-fat.jar');
+  assert.equal(nettyFat.hasNetty, true);
+  assert.equal(nettyFat.isFatJar, true);
+
+  // 3. Expanded detectedApis + normalized sorted serviceFiles (ignoring nested subpaths)
+  const apiJarBuf = buildZipBuffer({
+    'META-INF/MANIFEST.MF': 'Manifest-Version: 1.0\r\nMain-Class: dev.synthetic.ApiRunner\r\n',
+    'dev/synthetic/ApiRunner.class': buildStructuredClassBytes(65, {
+      classes: [
+        'dev/synthetic/ApiRunner',
+        'java/lang/ProcessBuilder',
+        'java/lang/management/ManagementFactory',
+        'java/net/SocketAddress', // must NOT match exact java.net.Socket!
+        'javax/crypto/Cipher',
+        'io/micronaut/data/annotation/Repository',
+        'io/micronaut/security/annotation/Secured',
+        'org/hibernate/Session',
+      ],
+      descriptors: [
+        '(Ljavax/sql/DataSource;[Ljava/nio/channels/SocketChannel;)V',
+        '()Ljava/lang/instrument/Instrumentation;',
+      ],
+      strings: [
+        'java/net/Socket', // string literal must NOT trigger java.net.Socket in structured classfile!
+      ],
+    }),
+    'META-INF/services/dev.synthetic.ZetaSpi': 'dev.synthetic.ZetaImpl\n',
+    'META-INF/services/dev.synthetic.AlphaSpi': 'dev.synthetic.AlphaImpl\n',
+    'META-INF/services/nested/ignored.Spi': 'dev.synthetic.IgnoredImpl\n',
+  });
+  const apiAnalysis = inspectJarBuffer(apiJarBuf, 'api-parity.jar');
+  assert.deepEqual(apiAnalysis.serviceFiles, ['dev.synthetic.AlphaSpi', 'dev.synthetic.ZetaSpi']);
+  assert.equal(apiAnalysis.serviceFilesCount, 2);
+  assert.equal(apiAnalysis.serviceProvidersCount, 2);
+  assert.deepEqual(apiAnalysis.detectedApis, [
+    'io.micronaut.data',
+    'io.micronaut.security',
+    'jakarta.persistence',
+    'java.lang.ProcessBuilder',
+    'java.lang.management',
+    'java.nio.channels',
+    'java.sql',
+    'javax.crypto',
+  ]);
+  assert.equal(apiAnalysis.detectedApis.includes('java.net.Socket'), false);
+
+  // Exact java.net.Socket / ServerSocket / DatagramSocket match works when referenced as a class
+  const socketJarBuf = buildZipBuffer({
+    'META-INF/MANIFEST.MF': 'Manifest-Version: 1.0\r\n',
+    'dev/synthetic/SocketClient.class': buildStructuredClassBytes(65, {
+      classes: ['dev/synthetic/SocketClient', 'java/net/Socket'],
+    }),
+  });
+  assert.deepEqual(inspectJarBuffer(socketJarBuf, 'socket.jar').detectedApis, ['java.net.Socket']);
+});
+
+test('startSession preflight rejects no-Main-Class JAR without spawning Java or leaking temp paths', async (t) => {
+  const noMainJarBuf = buildZipBuffer({
+    'META-INF/MANIFEST.MF': 'Manifest-Version: 1.0\r\n',
+    'dev/synthetic/DtoRecord.class': buildClassBytes(65, ['dev/synthetic/DtoRecord']),
+  });
+
+  // 1. Direct javaRunner check: ensureRuntime/resolveRuntime must never be called and upload must be cleaned up
+  let runtimeCalls = 0;
+  const spyJdkManager = {
+    resolveMatchingRuntime() { return null; },
+    recommendDownloadMajor() { return 21; },
+    async ensureRuntime() {
+      runtimeCalls++;
+      throw new Error('ensureRuntime should not be called when Main-Class is missing');
+    },
+    resolveRuntime() {
+      runtimeCalls++;
+      throw new Error('resolveRuntime should not be called when Main-Class is missing');
+    },
+  };
+  const runner = createJavaRunner({ jdkManager: spyJdkManager, defaultServicePort: 0 });
+  t.after(() => runner.close());
+
+  const stored = runner.storeUpload(noMainJarBuf, 'synthetic-dto-lib.jar');
+  assert.equal(stored.jarAnalysis.hasMainClass, false);
+
+  let caughtErr = null;
+  try {
+    await runner.startSession({
+      uploadId: stored.uploadId,
+      fileName: stored.fileName,
+    });
+  } catch (err) {
+    caughtErr = err;
+  }
+  assert.ok(caughtErr, 'Expected startSession to reject JAR without Main-Class');
+  assert.equal(runtimeCalls, 0, 'Preflight must reject before resolving/downloading JDK or spawning java');
+  assert.match(caughtErr.message, /synthetic-dto-lib\.jar/);
+  assert.match(caughtErr.message, /Main-Class/);
+  assert.match(caughtErr.message, /Browser JS VM/);
+  assert.equal(caughtErr.message.includes(stored.uploadId), false, 'Error must not leak uploadId');
+  assert.equal(caughtErr.message.includes('mlab-jar-'), false, 'Error must not leak temp dir prefix');
+  assert.equal(caughtErr.message.includes(os.tmpdir()), false, 'Error must not leak OS temp directory');
+  assert.equal(runner.inspectUpload(stored.uploadId), null, 'Rejected upload must be cleaned up immediately');
+
+  // 2. End-to-end over Relay HTTP upload + WS /local-java start
+  const relay = createRelay({ origins: [ALLOWED_ORIGIN], defaultServicePort: 0, jdkManager: {
+    ...spyJdkManager,
+    getStatus() {
+      return {
+        available: false,
+        localInstalled: false,
+        downloading: false,
+        downloadingVersion: null,
+        progress: 0,
+        detail: '',
+        version: null,
+        major: 0,
+        source: 'none',
+        javaBin: null,
+        javacBin: null,
+        agentReady: false,
+        error: null,
+        defaultMajor: 21,
+        supportedMajors: [17, 21, 25],
+        installedVersions: [],
+      };
+    },
+  } });
+  const rPort = await listen(relay);
+  t.after(() => relay.closeAll());
+
+  const upRes = await fetch(`http://127.0.0.1:${rPort}/local-java/upload`, {
+    method: 'POST',
+    headers: { Origin: ALLOWED_ORIGIN, 'Content-Type': 'application/octet-stream', 'X-File-Name': 'thin-lib.jar' },
+    body: noMainJarBuf,
+  });
+  assert.equal(upRes.status, 200);
+  const uploaded = await upRes.json();
+
+  const ws = await connectWs({ port: rPort, path: '/local-java', origin: ALLOWED_ORIGIN });
+  t.after(() => ws.close());
+
+  const errP = ws.waitFor((m) => m.t === 'error' || m.t === 'ready', 5000);
+  ws.sendJson({ t: 'start', uploadId: uploaded.uploadId, fileName: uploaded.fileName });
+  const msg = await errP;
+  assert.equal(msg.t, 'error');
+  assert.match(msg.error.message, /thin-lib\.jar/);
+  assert.match(msg.error.message, /Main-Class/);
+  assert.equal(msg.error.message.includes(uploaded.uploadId), false);
+  assert.equal(msg.error.message.includes(os.tmpdir()), false);
+  assert.equal(runtimeCalls, 0);
+});
+
+test('parseLogLine supports ISO-8601 and HH:mm:ss.SSS Logback timestamps and preserves levels, threads, and loggers', () => {
+  // 1. ISO-8601 UTC with T and Z (WARN)
+  const isoWarn = parseLogLine('2026-12-29T21:25:01.123Z [main] WARN  dev.synthetic.CacheService - Eviction threshold exceeded', 'stdout');
+  assert.equal(isoWarn.level, 'W');
+  assert.equal(isoWarn.thread, 'main');
+  assert.equal(isoWarn.logger, 'dev.synthetic.CacheService');
+  assert.equal(isoWarn.message, 'Eviction threshold exceeded');
+
+  // 2. ISO-8601 space separator with timezone offset (ERROR)
+  const isoOffsetErr = parseLogLine('2026-12-29 21:25:01.123-03:00 [pool-1-thread-2] ERROR dev.synthetic.Worker - Job failed with exit code 1', 'stdout');
+  assert.equal(isoOffsetErr.level, 'E');
+  assert.equal(isoOffsetErr.thread, 'pool-1-thread-2');
+  assert.equal(isoOffsetErr.logger, 'dev.synthetic.Worker');
+  assert.equal(isoOffsetErr.message, 'Job failed with exit code 1');
+
+  // 3. ISO-8601 comma milliseconds and level-before-thread format
+  const isoCommaErr = parseLogLine('2026-12-29 21:25:01,456 ERROR [default-nio-1] dev.synthetic.Controller : Unhandled exception', 'stdout');
+  assert.equal(isoCommaErr.level, 'E');
+  assert.equal(isoCommaErr.thread, 'default-nio-1');
+  assert.equal(isoCommaErr.logger, 'dev.synthetic.Controller');
+  assert.equal(isoCommaErr.message, 'Unhandled exception');
+
+  // 4. ISO-8601 without thread bracket and with microsecond precision
+  const isoNoThread = parseLogLine('2026-12-29T21:25:01.123456+00:00 WARN  dev.synthetic.Scheduler - Slow cycle', 'stdout');
+  assert.equal(isoNoThread.level, 'W');
+  assert.equal(isoNoThread.thread, 'main');
+  assert.equal(isoNoThread.logger, 'dev.synthetic.Scheduler');
+  assert.equal(isoNoThread.message, 'Slow cycle');
+
+  // 5. Classic HH:mm:ss.SSS format remains supported
+  const classicInfo = parseLogLine('21:25:01.123 [main] INFO  io.micronaut.runtime.Micronaut - Startup completed in 250ms.', 'stdout');
+  assert.equal(classicInfo.level, 'I');
+  assert.equal(classicInfo.thread, 'main');
+  assert.equal(classicInfo.logger, 'io.micronaut.runtime.Micronaut');
+  assert.equal(classicInfo.message, 'Startup completed in 250ms.');
+
+  // 6. Plain non-Logback stdout/stderr lines fall back cleanly
+  const plainOut = parseLogLine('Plain diagnostic output', 'stdout');
+  assert.equal(plainOut.level, 'I');
+  assert.equal(plainOut.logger, 'java.stdout');
+  assert.equal(plainOut.message, 'Plain diagnostic output');
+
+  const plainErr = parseLogLine('java.lang.IllegalStateException: synthetic error', 'stderr');
+  assert.equal(plainErr.level, 'E');
+  assert.equal(plainErr.logger, 'java.stderr');
+  assert.equal(plainErr.message, 'java.lang.IllegalStateException: synthetic error');
 });
 
 // ============================================================================
@@ -671,7 +956,7 @@ public class ServiceLoaderHttpApp {
   assert.equal(uploaded.jarAnalysis.recommendedJavaMajor, 21);
   assert.equal(uploaded.jarAnalysis.hasServiceLoader, true);
   assert.equal(uploaded.jarAnalysis.usesServiceLoaderBytecode, true);
-  assert.deepEqual(uploaded.jarAnalysis.serviceFiles, ['META-INF/services/dev.synthetic.spi.GreetingProvider']);
+  assert.deepEqual(uploaded.jarAnalysis.serviceFiles, ['dev.synthetic.spi.GreetingProvider']);
   assert.equal(uploaded.jarAnalysis.serviceProvidersCount, 2);
   assert.equal(uploaded.jarAnalysis.jdkReadyForJar, true);
   assert.equal(uploaded.jarAnalysis.needsDownload, false);

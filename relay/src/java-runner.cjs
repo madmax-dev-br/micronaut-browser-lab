@@ -25,16 +25,65 @@ const MAX_REPORTED_SERVICE_FILES = 60;
 const LIBRARY_PREFIXES = [
   'io/micronaut/', 'io/netty/', 'com/fasterxml/', 'org/slf4j/', 'ch/qos/',
   'reactor/', 'org/reactivestreams/', 'jakarta/', 'javax/', 'java/', 'sun/',
-  'jdk/', 'org/yaml/', 'org/apache/', 'kotlin/', 'META-INF/',
+  'jdk/', 'org/yaml/', 'org/apache/', 'kotlin/', 'kotlinx/', 'org/intellij/',
+  'org/jetbrains/', 'com/google/', 'META-INF/',
 ];
 
 const NOTABLE_API_MATCHERS = [
-  { id: 'java.util.ServiceLoader', prefix: 'java/util/ServiceLoader', isServiceLoader: true },
-  { id: 'io.micronaut.core.io.service.SoftServiceLoader', prefix: 'io/micronaut/core/io/service/SoftServiceLoader', isServiceLoader: true },
-  { id: 'java.sql', prefix: 'java/sql/' },
-  { id: 'java.nio.channels', prefix: 'java/nio/channels/' },
-  { id: 'java.lang.reflect.Proxy', prefix: 'java/lang/reflect/Proxy' },
-  { id: 'javax.net.ssl', prefix: 'javax/net/ssl/' },
+  {
+    id: 'java.util.ServiceLoader',
+    exact: ['java/util/ServiceLoader'],
+    isServiceLoader: true,
+  },
+  {
+    id: 'io.micronaut.core.io.service.SoftServiceLoader',
+    exact: ['io/micronaut/core/io/service/SoftServiceLoader'],
+    isServiceLoader: true,
+  },
+  {
+    id: 'java.sql',
+    prefixes: ['java/sql/', 'javax/sql/'],
+  },
+  {
+    id: 'java.nio.channels',
+    prefixes: ['java/nio/channels/'],
+  },
+  {
+    id: 'java.lang.reflect.Proxy',
+    exact: ['java/lang/reflect/Proxy'],
+  },
+  {
+    id: 'javax.net.ssl',
+    prefixes: ['javax/net/ssl/'],
+  },
+  {
+    id: 'java.net.Socket',
+    exact: ['java/net/Socket', 'java/net/ServerSocket', 'java/net/DatagramSocket'],
+  },
+  {
+    id: 'java.lang.ProcessBuilder',
+    exact: ['java/lang/ProcessBuilder'],
+  },
+  {
+    id: 'javax.crypto',
+    prefixes: ['javax/crypto/'],
+  },
+  {
+    id: 'java.lang.management',
+    prefixes: ['java/lang/management/', 'java/lang/instrument/'],
+  },
+  {
+    id: 'io.micronaut.data',
+    prefixes: ['io/micronaut/data/'],
+  },
+  {
+    id: 'io.micronaut.security',
+    prefixes: ['io/micronaut/security/'],
+  },
+  {
+    id: 'jakarta.persistence',
+    prefixes: ['jakarta/persistence/', 'javax/persistence/', 'org/hibernate/'],
+  },
 ];
 
 function classMajorToJavaRelease(major) {
@@ -117,29 +166,68 @@ function listenWithFallback(server, preferredPort, { strictPort = false, maxAtte
   });
 }
 
-// Parse classfile constant-pool UTF-8 entries to detect API references cleanly without false positives.
+function matchInternalClassName(internalName, detectedApisSet) {
+  if (!internalName) return false;
+  let foundServiceLoader = false;
+  for (const m of NOTABLE_API_MATCHERS) {
+    let matched = false;
+    if (m.exact && m.exact.includes(internalName)) {
+      matched = true;
+    } else if (m.prefixes) {
+      for (const prefix of m.prefixes) {
+        if (internalName.startsWith(prefix)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (matched) {
+      detectedApisSet.add(m.id);
+      if (m.isServiceLoader) foundServiceLoader = true;
+    }
+  }
+  return foundServiceLoader;
+}
+
+function matchDescriptorClassNames(desc, detectedApisSet) {
+  if (!desc || !desc.includes('L')) return false;
+  let foundServiceLoader = false;
+  let idx = 0;
+  while (idx < desc.length) {
+    const start = desc.indexOf('L', idx);
+    if (start < 0) break;
+    const end = desc.indexOf(';', start + 1);
+    if (end < 0) break;
+    const internalName = desc.slice(start + 1, end);
+    if (matchInternalClassName(internalName, detectedApisSet)) {
+      foundServiceLoader = true;
+    }
+    idx = end + 1;
+  }
+  return foundServiceLoader;
+}
+
+// Parse classfile constant-pool entries to detect API references cleanly without false positives,
+// matching src/zip/jar-analyzer.js semantics for real classfiles while also supporting minimal
+// synthetic constant-pool-only class buffers used in unit tests.
 function scanClassConstantPool(data, detectedApisSet) {
   let foundServiceLoader = false;
   if (!data || data.length < 10 || data.readUInt32BE(0) !== 0xcafebabe) return foundServiceLoader;
   const cpCount = data.readUInt16BE(8);
   let off = 10;
+  const utf8 = new Array(cpCount);
+  const classNameIndices = [];
+  const descriptorIndices = [];
+
   for (let idx = 1; idx < cpCount && off < data.length; idx++) {
     const tag = data[off++];
     switch (tag) {
       case 1: { // CONSTANT_Utf8
-        if (off + 2 > data.length) return foundServiceLoader;
+        if (off + 2 > data.length) { idx = cpCount; break; }
         const len = data.readUInt16BE(off);
         off += 2;
-        if (off + len > data.length) return foundServiceLoader;
-        if (len >= 9 && len <= 256) {
-          const s = data.subarray(off, off + len).toString('utf8');
-          for (const m of NOTABLE_API_MATCHERS) {
-            if (s.includes(m.prefix)) {
-              detectedApisSet.add(m.id);
-              if (m.isServiceLoader) foundServiceLoader = true;
-            }
-          }
-        }
+        if (off + len > data.length) { idx = cpCount; break; }
+        utf8[idx] = data.subarray(off, off + len).toString('utf8');
         off += len;
         break;
       }
@@ -148,9 +236,13 @@ function scanClassConstantPool(data, detectedApisSet) {
       case 9: // Fieldref
       case 10: // Methodref
       case 11: // InterfaceMethodref
-      case 12: // NameAndType
       case 17: // Dynamic
       case 18: // InvokeDynamic
+        off += 4;
+        break;
+      case 12: // NameAndType
+        if (off + 4 > data.length) { idx = cpCount; break; }
+        descriptorIndices.push(data.readUInt16BE(off + 2));
         off += 4;
         break;
       case 5: // Long
@@ -159,8 +251,16 @@ function scanClassConstantPool(data, detectedApisSet) {
         idx++; // occupies 2 constant pool slots
         break;
       case 7: // Class
-      case 8: // String
+        if (off + 2 > data.length) { idx = cpCount; break; }
+        classNameIndices.push(data.readUInt16BE(off));
+        off += 2;
+        break;
       case 16: // MethodType
+        if (off + 2 > data.length) { idx = cpCount; break; }
+        descriptorIndices.push(data.readUInt16BE(off));
+        off += 2;
+        break;
+      case 8: // String
       case 19: // Module
       case 20: // Package
         off += 2;
@@ -169,9 +269,39 @@ function scanClassConstantPool(data, detectedApisSet) {
         off += 3;
         break;
       default:
-        return foundServiceLoader;
+        idx = cpCount;
+        break;
     }
   }
+
+  if (classNameIndices.length > 0 || descriptorIndices.length > 0) {
+    for (let i = 0; i < classNameIndices.length; i++) {
+      const name = utf8[classNameIndices[i]];
+      if (!name) continue;
+      if (name.startsWith('[')) {
+        if (matchDescriptorClassNames(name, detectedApisSet)) foundServiceLoader = true;
+      } else if (matchInternalClassName(name, detectedApisSet)) {
+        foundServiceLoader = true;
+      }
+    }
+    for (let i = 0; i < descriptorIndices.length; i++) {
+      const desc = utf8[descriptorIndices[i]];
+      if (desc && matchDescriptorClassNames(desc, detectedApisSet)) {
+        foundServiceLoader = true;
+      }
+    }
+  } else {
+    for (let i = 1; i < utf8.length; i++) {
+      const s = utf8[i];
+      if (!s) continue;
+      if (s.startsWith('[') || (s.includes('L') && s.includes(';'))) {
+        if (matchDescriptorClassNames(s, detectedApisSet)) foundServiceLoader = true;
+      } else if (matchInternalClassName(s, detectedApisSet)) {
+        foundServiceLoader = true;
+      }
+    }
+  }
+
   return foundServiceLoader;
 }
 
@@ -293,7 +423,7 @@ function inspectJarBuffer(buf, fileName = 'app.jar', { jdkManager = null } = {})
   let minClassMajor = null;
   let maxClassMajor = null;
   let usesServiceLoaderBytecode = false;
-  const serviceFilesAll = [];
+  const serviceFilesSet = new Set();
   let serviceProvidersCount = 0;
   const detectedApisSet = new Set();
   const multiReleaseSet = new Set();
@@ -324,12 +454,15 @@ function inspectJarBuffer(buf, fileName = 'app.jar', { jdkManager = null } = {})
       continue;
     }
 
-    if (name.startsWith('META-INF/services/') && !name.endsWith('/') && name.length > 'META-INF/services/'.length) {
-      serviceFilesAll.push(name);
-      try {
-        const data = inflateEntry(buf, localOff, compSize, method);
-        if (data) serviceProvidersCount += countServiceProviders(data.toString('utf8'));
-      } catch { /* ignore unreadable service descriptor */ }
+    if (name.startsWith('META-INF/services/') && !name.endsWith('/')) {
+      const svc = name.slice('META-INF/services/'.length);
+      if (svc && !svc.includes('/')) {
+        serviceFilesSet.add(svc);
+        try {
+          const data = inflateEntry(buf, localOff, compSize, method);
+          if (data) serviceProvidersCount += countServiceProviders(data.toString('utf8'));
+        } catch { /* ignore unreadable service descriptor */ }
+      }
       continue;
     }
 
@@ -356,9 +489,9 @@ function inspectJarBuffer(buf, fileName = 'app.jar', { jdkManager = null } = {})
     }
   }
 
-  serviceFilesAll.sort();
+  const serviceFilesAll = [...serviceFilesSet].sort();
   const hasMainClass = Boolean(mainClass);
-  const isFatJar = hasMicronautRuntime || totalClasses > 100;
+  const isFatJar = hasMicronautRuntime || hasNetty || (totalClasses - appClassesCount) >= 50;
   const requiredJavaMajor = classMajorToJavaRelease(maxClassMajor);
   const recommendedJavaMajor = recommendJavaMajor(requiredJavaMajor);
   const hasServiceLoader = usesServiceLoaderBytecode || serviceFilesAll.length > 0;
@@ -381,7 +514,7 @@ function inspectJarBuffer(buf, fileName = 'app.jar', { jdkManager = null } = {})
     }
     for (const api of detectedApis) {
       if (api !== 'java.util.ServiceLoader' && api !== 'io.micronaut.core.io.service.SoftServiceLoader') {
-        localJavaReasons.push(`References JDK API ${api}`);
+        localJavaReasons.push(`References JDK/framework API ${api}`);
       }
     }
   }
@@ -444,16 +577,20 @@ function inspectJarBuffer(buf, fileName = 'app.jar', { jdkManager = null } = {})
 }
 
 function parseLogLine(line, stream) {
-  const trimmed = line.replace(/\r$/, '');
-  const m = trimmed.match(/^(?:\d{2}:\d{2}:\d{2}(?:\.\d{3})?\s+)?(?:\[([^\]]+)\]\s+)?(TRACE|DEBUG|INFO|WARN|ERROR)\s+(\S+)\s+--?\s+(.*)$/);
+  const trimmed = String(line || '').replace(/\r$/, '').replace(/\x1b\[[0-9;]*m/g, '');
+  const m = trimmed.match(
+    /^(?:(?:\d{4}-\d{2}-\d{2}[T\s])?\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?\s+)?(?:(TRACE|DEBUG|INFO|WARN|ERROR)\s+\[([^\]]+)\]|(?:\[([^\]]+)\]\s+)?(TRACE|DEBUG|INFO|WARN|ERROR))\s+(\S+)\s+(?:--?|:)\s+(.*)$/
+  );
   if (m) {
     const lvlMap = { TRACE: 'V', DEBUG: 'D', INFO: 'I', WARN: 'W', ERROR: 'E' };
+    const rawLevel = m[1] || m[4];
+    const thread = m[2] || m[3] || 'main';
     return {
       at: Date.now(),
-      level: lvlMap[m[2]] || 'I',
-      logger: m[3],
-      thread: m[1] || 'main',
-      message: m[4],
+      level: lvlMap[rawLevel] || 'I',
+      logger: m[5],
+      thread,
+      message: m[6],
     };
   }
   return {
@@ -714,6 +851,15 @@ function createJavaRunner({
       };
     } else {
       throw new Error('Missing uploadId or JAR file');
+    }
+
+    if (!jarAnalysis.hasMainClass) {
+      if (uploadId) deleteUpload(uploadId);
+      const safeName = path.basename(String(resolvedFileName || 'app.jar'));
+      throw new Error(
+        `Cannot run '${safeName}' on Local Java: META-INF/MANIFEST.MF has no Main-Class attribute (thin or library JAR). `
+        + 'Use a runnable shadow/fat JAR or switch to Browser JS VM.'
+      );
     }
 
     const explicitMajor = javaMajor !== null && javaMajor !== undefined && javaMajor !== ''
@@ -1237,4 +1383,5 @@ module.exports = {
   inspectJarBuffer,
   classMajorToJavaRelease,
   recommendJavaMajor,
+  parseLogLine,
 };
